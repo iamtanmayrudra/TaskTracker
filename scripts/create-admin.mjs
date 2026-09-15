@@ -1,4 +1,4 @@
-import { createUser, transaction } from '../src/lib/workspace-store.mjs';
+import { createUser, transaction } from '../src/server/workspace/store.mjs';
 
 try {
   await transaction((db) => createUser(db, { name: process.env.MYTASK_ADMIN_NAME, email: process.env.MYTASK_ADMIN_EMAIL, password: process.env.MYTASK_ADMIN_PASSWORD }));

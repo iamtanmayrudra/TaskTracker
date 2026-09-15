@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createUser, applyAction, sessionUser, login, logout, workspaceSnapshot, downloadDocument, transaction, readStore } from '../src/lib/workspace-store.mjs';
-import { ROLES, canUseFolder, canViewProject } from '../src/lib/workspace-policy.mjs';
+import { createUser, applyAction, sessionUser, login, logout, workspaceSnapshot, downloadDocument, transaction, readStore } from '../../src/server/workspace/store.mjs';
+import { ROLES, canUseFolder, canViewProject } from '../../src/features/workspace/domain/policy.mjs';
 
 function fixture() {
   const db = { users: [], sessions: [], projects: [], folders: [], documents: [], audit: [], notifications: [], loginAttempts: [] };
@@ -90,6 +90,13 @@ test('duplicates and cross-project moves are rejected; explicit grants still req
   applyAction(db, admin, 'projects.removeMember', { projectId: project.id, userId: dev.id, reason: 'Project ended' });
   forbidden(() => downloadDocument(db, dev, doc.id, 1));
 });
+test('restore cannot create duplicate active documents', () => {
+  const { db, admin, folder } = fixture();
+  const doc = applyAction(db, admin, 'documents.upload', upload(folder('requirements').id));
+  applyAction(db, admin, 'documents.archive', { documentId: doc.id });
+  applyAction(db, admin, 'documents.upload', upload(folder('requirements').id));
+  assert.throws(() => applyAction(db, admin, 'documents.restore', { documentId: doc.id }), (error) => error.status === 409);
+});
 test('task reassignment revokes old assignee access immediately and preserves attribution and nested evidence', () => {
   const { db, admin, users, project, folder } = fixture();
   const dev2 = createUser(db, { name: 'Second developer', email: 'second@example.test', password: 'test-password-12345', role: 'BACKEND_DEVELOPER' }, admin);
@@ -119,6 +126,8 @@ test('authentication hashes passwords, rejects invalid logins, expires sessions 
   const { token } = login(db, admin.email, 'test-password-12345');
   assert.equal(sessionUser(db, token).id, admin.id);
   assert.notEqual(db.sessions[0].hash, token);
+  db.sessions[0].expiresAt = Date.now() - 1;
+  assert.throws(() => sessionUser(db, token), (e) => e.status === 401);
   logout(db, token);
   assert.throws(() => sessionUser(db, token), (e) => e.status === 401);
   assert.throws(() => createUser(db, {}), /already complete/);
@@ -134,5 +143,5 @@ test('disk transactions persist and serialize concurrent writes; failed writes r
     assert.equal((await readStore()).notifications.length, 5);
     await assert.rejects(transaction((db) => { db.notifications = []; throw new Error('Rollback'); }));
     assert.equal((await readStore()).notifications.length, 5);
-  } finally { if (oldDirectory) process.env.MYTASK_DATA_DIR = oldDirectory; else delete process.env.MYTASK_DATA_DIR; await rm(directory, { recursive: true, force: true }); }
+  } finally { if (oldDirectory) process.env.MYTASK_DATA_DIR = oldDirectory; else delete process.env.MYTASK_DATA_DIR; assert.ok(path.resolve(directory).startsWith(path.join(os.tmpdir(), 'mytask-store-test-'))); await rm(directory, { recursive: true, force: true }); }
 });

@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { transaction, createUser } from '../src/lib/workspace-store.mjs';
+import { transaction, createUser } from '../../src/server/workspace/store.mjs';
 
 test('production HTTP: auth, CSRF, projects, multipart versions, permissions, logout', { timeout: 120000 }, async () => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'mytask-http-test-'));

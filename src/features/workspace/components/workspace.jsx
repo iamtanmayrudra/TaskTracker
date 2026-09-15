@@ -15,7 +15,7 @@ function FolderIcon() { return <svg className="h-5 w-5 shrink-0 text-indigo-500"
 function Dialog({ title, onClose, children }) {
   const ref = useRef(null);
   useEffect(() => { ref.current.showModal(); }, []);
-  return <dialog ref={ref} onCancel={onClose} className="m-auto max-h-[90vh] w-[calc(100%-2rem)] max-w-lg overflow-y-auto rounded-2xl p-0 shadow-2xl backdrop:bg-slate-950/40" aria-labelledby="dialog-title"><div className="flex items-center justify-between border-b border-slate-100 p-5"><h2 id="dialog-title" className="text-lg font-bold">{title}</h2><button onClick={onClose} className="icon-button" aria-label="Close dialog">×</button></div><div className="p-5">{children}</div></dialog>;
+  return <dialog ref={ref} onCancel={(event) => { event.preventDefault(); onClose(); }} className="m-auto max-h-[90vh] w-[calc(100%_-_2rem)] max-w-lg overflow-y-auto rounded-2xl p-0 shadow-2xl backdrop:bg-slate-950/40" aria-labelledby="dialog-title"><div className="flex items-center justify-between border-b border-slate-100 p-5"><h2 id="dialog-title" className="text-lg font-bold">{title}</h2><button onClick={onClose} className="icon-button" aria-label="Close dialog">×</button></div><div className="p-5">{children}</div></dialog>;
 }
 
 export default function Workspace() {

@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import Workspace from '../../components/workspace';
-import { readStore, sessionUser } from '../../lib/workspace-store.mjs';
+import Workspace from '@/features/workspace/components/workspace';
+import { readStore, sessionUser } from '@/server/workspace/store.mjs';
 
 export const dynamic = 'force-dynamic';
 

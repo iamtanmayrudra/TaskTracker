@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
-import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser } from './workspace-policy.mjs';
+import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser } from '../../features/workspace/domain/policy.mjs';
 
 export class WorkspaceError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -163,7 +163,8 @@ export function applyAction(db, user, action, input) {
     const target = db.users.find((u) => u.id === input.userId && u.active);
     requireThat(target && target.role !== 'SUPER_ADMIN', 'Select an active project member.', 400);
     requireThat(input.eta && Number.isFinite(Date.parse(input.eta)), 'Assignment ETA is required.', 400);
-    const teams = [...new Set(input.teams || [])];
+    requireThat(Array.isArray(input.teams), 'Select valid teams.', 400);
+    const teams = [...new Set(input.teams)];
     requireThat(canAssignMember(user, project, target, teams));
     const existing = project.members.find((m) => m.userId === target.id);
     if (existing) requireThat(canAssignMember(user, project, target, existing.teams));
@@ -251,7 +252,8 @@ export function applyAction(db, user, action, input) {
   }
   if (action === 'folders.permissions') {
     const { folder, project } = folderFor(db, user, input.folderId, 'permissions');
-    const readers = [...new Set(input.readers || [])];
+    requireThat(Array.isArray(input.readers), 'Select valid project members.', 400);
+    const readers = [...new Set(input.readers)];
     requireThat(readers.every((reader) => project.members.some((m) => m.userId === reader)), 'Read access can only be granted to project members.', 400);
     const old = folder.readers;
     folder.readers = readers;
@@ -287,6 +289,7 @@ export function applyAction(db, user, action, input) {
     }
     if (action === 'documents.restore') {
       requireThat(document.status === 'Archived', 'Document is not archived.', 409);
+      requireThat(!db.documents.some((d) => d.id !== document.id && d.folderId === document.folderId && d.name.toLowerCase() === document.name.toLowerCase() && d.status !== 'Archived'), 'An active document with this name exists. Move this archived document to another folder before restoring it.', 409);
       document.status = document.previousStatus || 'Draft';
     }
     if (action === 'documents.status') {
