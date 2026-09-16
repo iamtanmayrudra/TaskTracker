@@ -2,9 +2,11 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { useToast } from '@/components/feedback/toast-provider';
 
 export default function LoginPage() {
   const router = useRouter();
+  const showToast = useToast();
   const [showPassword, setShowPassword] = useState(false);
   const [setup, setSetup] = useState(false);
   const [setupAllowed, setSetupAllowed] = useState(true);
@@ -30,6 +32,7 @@ export default function LoginPage() {
       const response = await fetch(`/api/workspace/${setup ? 'setup' : 'login'}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
+      showToast(setup ? 'Workspace created successfully.' : 'Signed in successfully.');
       router.replace('/dashboard'); router.refresh();
     } catch (error) { setError(error.message || 'Unable to sign in. Please try again.'); }
     finally { setBusy(false); }

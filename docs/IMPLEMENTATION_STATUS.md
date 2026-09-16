@@ -7,7 +7,9 @@ Implemented from the specification's first-priority folder system:
 - Real login, first-administrator setup, password hashing, expiring server sessions, logout, and account deactivation.
 - Seven organizational roles, project isolation, team scope, and current task-assignment checks on APIs as well as UI controls.
 - Project creation by Super Admin, initial budget/currency and ETA, eleven automatic standard folders, and controlled custom subfolder names.
-- Project membership with ETA and reason. SA assigns PM, PM assigns leads, TL assigns developers within its team, and QA Lead assigns QA Members. SA retains the override from section 27.
+- Project membership with ETA and reason is managed exclusively by Super Admin through Team management. Super Admin can assign resources across teams; PMs and leads cannot add or remove project membership. Leads retain task-assignment permissions within existing project membership.
+- Each project membership can have an explicit reporting supervisor. PM and lead user directories, member metadata, activity, and time reports follow direct and indirect reporting assignments. Sharing a team label does not grant access to another lead's resources. Existing memberships without a supervisor remain unassigned until Super Admin sets one. Removing or deactivating a supervisor clears direct reporting links for reassignment.
+- Developer and QA project timers use persisted server timestamps, with one running timer per person. Time tracking shows personal records, team-scoped records to leads, project records to the PM, and all records to Super Admin. Timers continue across refresh/sign-out and stop on assignment changes, membership removal, deactivation, or project completion/cancellation.
 - Project manager replacement and membership removal revoke project access. Documents and historical attribution remain.
 - Task attachment folders with assignee, team, task ID, and ETA. Reassignment updates every nested folder, audit history, and affected-user notifications.
 - Uploads, document metadata, versions, historical downloads, comments, approval/status changes, same-project moves, recoverable archive/restore, and explicit folder read grants.
@@ -35,7 +37,7 @@ This milestone does not claim the entire v3 specification is complete. The previ
 
 ## Interpretation of ambiguous rules
 
-- Section 27 overrides earlier assignment matrices: PM cannot directly assign developers/QA members. SA can override.
+- The current product requirement supersedes the original membership matrix: only Super Admin controls project membership. Task assignments within existing membership retain their scoped lead permissions.
 - Only SA can create projects in this milestone (PM creation was optional).
 - Standard project folder names are fixed for all roles. Lower roles create only permitted subfolders.
 - Requirements/design/technical/release documents are readable by project members. Management/reports/archive require management authority or explicit grants. Cross-team implementation and QA folders require explicit read grants.

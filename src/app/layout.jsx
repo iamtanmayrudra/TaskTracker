@@ -1,4 +1,5 @@
 import './globals.css';
+import ToastProvider from '@/components/feedback/toast-provider';
 
 export const metadata = {
   title: 'MyTask — Project workspace',
@@ -6,5 +7,12 @@ export const metadata = {
 };
 
 export default function RootLayout({ children }) {
-  return <html lang="en"><body>{children}</body></html>;
+  return (
+    <html lang="en">
+      {/* Extensions may add body attributes before React hydrates the page. */}
+      <body suppressHydrationWarning>
+        <ToastProvider>{children}</ToastProvider>
+      </body>
+    </html>
+  );
 }

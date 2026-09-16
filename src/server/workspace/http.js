@@ -14,10 +14,10 @@ function originCheck(request) {
   const origin = request.headers.get('origin');
   requireThat(origin && origin === new URL(request.url).origin, 'Request origin is not allowed.', 403);
 }
-async function jsonBody(request) {
-  requireThat(Number(request.headers.get('content-length') || 0) <= 20000, 'Request is too large.', 413);
+async function jsonBody(request, limit = 20000) {
+  requireThat(Number(request.headers.get('content-length') || 0) <= limit, 'Request is too large.', 413);
   const raw = await request.text();
-  requireThat(raw.length <= 20000, 'Request is too large.', 413);
+  requireThat(Buffer.byteLength(raw) <= limit, 'Request is too large.', 413);
   try {
     const input = JSON.parse(raw);
     requireThat(input && typeof input === 'object' && !Array.isArray(input), 'Invalid request body.', 400);
@@ -77,7 +77,7 @@ export async function POST(request, context) {
       return response(await transaction((db) => applyAction(db, sessionUser(db, request.cookies.get(COOKIE)?.value), 'documents.upload', input)));
     }
     if (route === 'action') {
-      const { action, ...input } = await jsonBody(request);
+      const { action, ...input } = await jsonBody(request, 200000);
       requireThat(typeof action === 'string', 'An action is required.', 400);
       return response(await transaction((db) => applyAction(db, sessionUser(db, request.cookies.get(COOKIE)?.value), action, input)));
     }

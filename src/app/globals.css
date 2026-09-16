@@ -5,9 +5,145 @@
 @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&display=swap');
 
 @layer base { body { @apply bg-slate-50 text-slate-900 antialiased; font-family: Manrope, ui-sans-serif, system-ui, sans-serif; } }
+.password-input-wrap { position: relative; width: 100%; }
+.password-input-wrap .password-input { display: block; width: 100%; padding-right: 3rem; }
+.password-input::-ms-reveal { display: none; }
+.password-input-wrap .password-visibility-toggle {
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+}
+.password-visibility-toggle svg { display: block; width: 20px; height: 20px; }
 @layer components {
   .nav-item { @apply flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-semibold text-slate-500 transition hover:bg-slate-100 hover:text-slate-900; }
   .nav-item-active { @apply bg-indigo-50 text-indigo-700 shadow-sm; }
   .icon-button { @apply grid h-10 w-10 place-items-center rounded-xl text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-400; }
   .field { @apply w-full rounded-xl border border-slate-200 bg-white px-3.5 py-3 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-indigo-400 focus:ring-4 focus:ring-indigo-100; }
+
+  select.field {
+    @apply min-w-0 max-w-full cursor-pointer appearance-none rounded-xl border-indigo-200 py-3 pl-4 pr-14 font-semibold text-slate-700;
+    min-height: 48px;
+    text-overflow: ellipsis;
+    background-color: #fff;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='9' fill='%23eef2ff'/%3E%3Cpath d='m9 12 5 5 5-5' fill='none' stroke='%234f46e5' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"), linear-gradient(180deg, #fff 0%, #f8faff 100%);
+    background-position: right 10px center, center;
+    background-size: 28px 28px, 100% 100%;
+    background-repeat: no-repeat;
+    box-shadow: 0 2px 5px rgb(79 70 229 / 5%), inset 0 1px 0 rgb(255 255 255 / 90%);
+    transition: border-color 160ms ease, box-shadow 160ms ease;
+  }
+
+  select.field:hover:not(:disabled) {
+    border-color: #a5b4fc;
+    box-shadow: 0 4px 12px rgb(79 70 229 / 10%);
+  }
+
+  select.field:focus {
+    border-color: #6366f1;
+    outline: none;
+    box-shadow: 0 0 0 4px rgb(99 102 241 / 14%), 0 4px 12px rgb(79 70 229 / 8%);
+  }
+
+  select.field:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+    box-shadow: none;
+  }
+
+  select.field option {
+    background: #fff;
+    color: #334155;
+    font-weight: 500;
+  }
+
+  select.field option:checked {
+    background: #eef2ff;
+    color: #4338ca;
+    font-weight: 700;
+  }
+
+  select.field option:disabled { color: #94a3b8; }
+
+  select.field[multiple], select.field[size] {
+    background-image: none;
+    padding-right: 1rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  select.field { transition: none; }
+}
+
+@media (forced-colors: active) {
+  select.field {
+    appearance: auto;
+    background-image: none;
+    padding-right: 1rem;
+  }
+  select.field:focus { outline: 2px solid Highlight; }
+}
+
+@layer components {
+  .select-trigger.field {
+    @apply flex min-h-12 w-full items-center gap-3 rounded-xl border-indigo-200 py-2.5 pl-4 pr-2.5 font-semibold text-slate-700;
+    background: linear-gradient(180deg, #fff, #f8faff);
+    box-shadow: 0 2px 5px rgb(79 70 229 / 5%);
+    transition: border-color 160ms ease, box-shadow 160ms ease;
+  }
+  .select-trigger.field:hover:not(:disabled) { border-color: #a5b4fc; box-shadow: 0 4px 12px rgb(79 70 229 / 10%); }
+  .select-trigger.field:focus-visible, .select-trigger.field.select-trigger-open {
+    border-color: #818cf8;
+    outline: none;
+    box-shadow: 0 0 0 4px rgb(99 102 241 / 12%);
+  }
+  .select-trigger.field.select-trigger-invalid { border-color: #f43f5e; }
+  .select-trigger:disabled { cursor: not-allowed; opacity: .55; }
+  .select-chevron { @apply grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-indigo-50 text-indigo-600; }
+  .select-chevron svg { transition: transform 180ms ease; }
+  .select-trigger-open .select-chevron svg { transform: rotate(180deg); }
+  .select-menu {
+    @apply fixed z-[120] overflow-y-auto overscroll-contain rounded-2xl border border-indigo-100 bg-white p-1.5;
+    box-sizing: border-box;
+    box-shadow: 0 16px 40px -8px rgb(30 27 75 / 18%), 0 4px 12px rgb(79 70 229 / 6%);
+    animation: select-menu-in 180ms cubic-bezier(.2, .8, .2, 1) both;
+    transform-origin: top center;
+    scrollbar-width: thin;
+    scrollbar-color: #c7d2fe transparent;
+  }
+  .select-menu-above { transform-origin: bottom center; }
+  .select-option {
+    @apply flex min-h-10 cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-slate-600;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .select-option + .select-option { margin-top: 2px; }
+  .select-option-active { @apply bg-indigo-50 text-indigo-700; }
+  .select-option-selected { @apply bg-indigo-50 font-bold text-indigo-700; }
+  .select-option-selected.select-option-active { background-color: #e0e7ff; }
+  .select-option-disabled { @apply cursor-not-allowed text-slate-400; background: transparent; }
+}
+
+@keyframes select-menu-in {
+  from { opacity: 0; transform: translateY(-5px) scale(.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .select-menu { animation: none; }
+  .select-trigger.field, .select-chevron svg, .select-option { transition: none; }
+}
+
+@media (forced-colors: active) {
+  .select-trigger.field, .select-menu { background: Canvas; border: 1px solid ButtonText; }
+  .select-trigger.field:focus-visible { outline: 2px solid Highlight; }
+  .select-option-active { outline: 2px solid Highlight; }
+  .select-option-selected { color: Highlight; }
 }

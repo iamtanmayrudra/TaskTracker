@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
-import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser } from '../../features/workspace/domain/policy.mjs';
+import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, PROJECT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser, userDirectory, reportsUnder, canViewTeamMember } from '../../features/workspace/domain/policy.mjs';
 
 export class WorkspaceError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
@@ -11,6 +11,28 @@ export function requireThat(condition, message = 'You do not have permission to 
 }
 const id = () => randomUUID();
 const now = () => new Date().toISOString();
+const timerRoles = ['BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER', 'QA_MEMBER'];
+function stopTimers(db, userId, projectId, reason) {
+  for (const entry of db.timeEntries || []) {
+    if (entry.userId === userId && !entry.endedAt && (!projectId || entry.projectId === projectId)) {
+      entry.endedAt = now(); entry.stopReason = reason;
+    }
+  }
+}
+function clearReports(db, actor, project, supervisorId) {
+  for (const member of project.members.filter((member) => member.reportsToId === supervisorId)) {
+    member.reportsToId = null;
+    audit(db, actor, project.id, 'Reporting assignment cleared', member.userId, supervisorId, null);
+  }
+}
+function visibleTimeEntries(db, user) {
+  return (db.timeEntries || []).filter((entry) => {
+    if (user.role === 'SUPER_ADMIN' || entry.userId === user.id) return true;
+    const project = db.projects.find((p) => p.id === entry.projectId);
+    if (!canViewProject(user, project)) return false;
+    return canViewTeamMember(user, project, entry.userId);
+  }).map((entry) => ({ ...entry, user: publicUser(db.users.find((u) => u.id === entry.userId)), projectName: db.projects.find((p) => p.id === entry.projectId)?.name || entry.projectName })).reverse();
+}
 const emptyStore = () => ({ version: 1, users: [], sessions: [], projects: [], folders: [], documents: [], audit: [], notifications: [], loginAttempts: [] });
 export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DIR || path.join(process.cwd(), '.mytask-data')); }
 export async function readStore() {
@@ -47,6 +69,10 @@ function folderName(value) {
   const name = textValue(value, 'Folder name', 80);
   requireThat(/^[\p{L}\p{N}][\p{L}\p{N} _.-]*$/u.test(name) && !name.endsWith('.'), 'Use letters, numbers, spaces, underscores, dots, or hyphens in folder names.', 400);
   return name;
+}
+function clientNameValue(value = '') {
+  requireThat(typeof value === 'string' && value.trim().length <= 160, 'Client name must be at most 160 characters.', 400);
+  return value.trim();
 }
 export function audit(db, user, projectId, action, resource, oldValue = null, newValue = null, team = null) {
   db.audit.push({ id: id(), userId: user.id, userName: user.name, role: user.role, projectId, resource, action, oldValue, newValue, team, timestamp: now() });
@@ -116,12 +142,13 @@ export function workspaceSnapshot(db, user) {
   const projectIds = new Set(projects.map((p) => p.id));
   const folders = db.folders.filter((f) => projectIds.has(f.projectId) && canUseFolder(user, projects.find((p) => p.id === f.projectId), f));
   const folderIds = new Set(folders.map((f) => f.id));
-  const peers = new Set(projects.flatMap((p) => p.members.map((m) => m.userId)));
-  const candidateRoles = { PROJECT_MANAGER: ['TEAM_LEAD', 'QA_LEAD'], TEAM_LEAD: ['BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'], QA_LEAD: ['QA_MEMBER'] }[user.role] || [];
+  const peers = new Set(projects.flatMap((p) => p.members.filter((m) => canViewTeamMember(user, p, m.userId)).map((m) => m.userId)));
   return {
-    user: publicUser(user), roles: ROLES, statuses: DOCUMENT_STATUSES,
-    users: db.users.filter((u) => user.role === 'SUPER_ADMIN' || peers.has(u.id) || u.id === user.id || candidateRoles.includes(u.role)).map((u) => user.role === 'SUPER_ADMIN' || peers.has(u.id) || u.id === user.id ? publicUser(u) : { id: u.id, name: u.name, role: u.role, active: u.active }),
-    projects: projects.map((p) => ({ ...p, members: managesProject(user, p) ? p.members : p.members.filter((m) => m.userId === user.id || canAssignMember(user, p, db.users.find((u) => u.id === m.userId), m.teams)), budget: ['SUPER_ADMIN', 'PROJECT_MANAGER'].includes(user.role) ? p.budget : undefined, canManage: managesProject(user, p), canAssign: managesProject(user, p) || ['TEAM_LEAD', 'QA_LEAD'].includes(user.role) })),
+    user: publicUser(user), roles: ROLES, statuses: DOCUMENT_STATUSES, projectStatuses: PROJECT_STATUSES,
+    directoryUsers: userDirectory(db, user),
+    timeEntries: visibleTimeEntries(db, user), serverTime: now(),
+    users: db.users.filter((u) => user.role === 'SUPER_ADMIN' || peers.has(u.id) || u.id === user.id).map(publicUser),
+    projects: projects.map((p) => ({ ...p, members: p.members.filter((m) => canViewTeamMember(user, p, m.userId)), budget: ['SUPER_ADMIN', 'PROJECT_MANAGER'].includes(user.role) ? p.budget : undefined, canManage: managesProject(user, p), canAssign: user.role === 'SUPER_ADMIN' })),
     folders: folders.map((f) => ({ ...f, permissions: Object.fromEntries(['view', 'download', 'upload', 'create', 'rename', 'move', 'approve', 'archive', 'permissions', 'comment'].map((action) => [action, canUseFolder(user, projects.find((p) => p.id === f.projectId), f, action)])) })),
     documents: db.documents.filter((d) => folderIds.has(d.folderId)).map(safeDocument),
     audit: db.audit.filter((e) => user.role === 'SUPER_ADMIN' || (e.projectId && canViewAudit(user, projects.find((p) => p.id === e.projectId), e))).slice(-300).reverse(),
@@ -130,12 +157,73 @@ export function workspaceSnapshot(db, user) {
 }
 
 export function applyAction(db, user, action, input) {
+  if (action === 'time.start') {
+    requireThat(user.active && timerRoles.includes(user.role));
+    const project = projectFor(db, user, input.projectId);
+    requireThat(membership(user, project)?.teams.includes(input.team), 'Select one of your assigned teams.', 403);
+    requireThat(!['Completed', 'Cancelled'].includes(project.status), 'Time cannot be started for a completed or cancelled project.', 400);
+    requireThat(!(db.timeEntries || []).some((entry) => entry.userId === user.id && !entry.endedAt), 'Stop your running timer before starting another.', 409);
+    requireThat(typeof (input.note || '') === 'string' && (input.note || '').length <= 500, 'Work description must be at most 500 characters.', 400);
+    const entry = { id: id(), userId: user.id, projectId: project.id, projectName: project.name, team: input.team, note: (input.note || '').trim(), startedAt: now(), endedAt: null };
+    (db.timeEntries ||= []).push(entry);
+    audit(db, user, project.id, 'Work timer started', entry.id, null, { team: entry.team, note: entry.note }, entry.team);
+    return entry;
+  }
+  if (action === 'time.stop') {
+    const entry = (db.timeEntries || []).find((entry) => entry.id === input.entryId);
+    requireThat(entry && entry.userId === user.id);
+    if (!entry.endedAt) {
+      entry.endedAt = now();
+      audit(db, user, entry.projectId, 'Work timer stopped', entry.id, null, { startedAt: entry.startedAt, endedAt: entry.endedAt }, entry.team);
+    }
+    return entry;
+  }
+  if (action === 'users.profile') {
+    requireThat(!input.userId || input.userId === user.id);
+    const name = textValue(input.name, 'Name');
+    requireThat(typeof input.skills === 'string' && input.skills.length <= 500, 'Technology skills must be at most 500 characters.', 400);
+    const avatar = input.avatar ?? user.avatar ?? '';
+    requireThat(typeof avatar === 'string' && avatar.length <= 180000, 'Profile photo is too large.', 400);
+    if (avatar) {
+      const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(avatar);
+      requireThat(match, 'Use a JPEG, PNG, or WebP profile photo.', 400);
+      const bytes = Buffer.from(match[2], 'base64');
+      const valid = match[1] === 'jpeg' ? bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])) : match[1] === 'png' ? bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+      requireThat(valid && bytes.length <= 128 * 1024, 'Use a valid photo up to 128 KB.', 400);
+    }
+    const previous = { name: user.name, skills: user.skills || '', hasPhoto: Boolean(user.avatar) };
+    Object.assign(user, { name, skills: input.skills.trim(), avatar });
+    audit(db, user, null, 'Profile updated', user.id, previous, { name, skills: user.skills, hasPhoto: Boolean(avatar) });
+    return publicUser(user);
+  }
+  if (action === 'projects.update') {
+    requireThat(user.role === 'SUPER_ADMIN');
+    const project = projectFor(db, user, input.projectId);
+    const name = textValue(input.name, 'Project name');
+    requireThat(!db.projects.some((p) => p.id !== project.id && p.name.toLowerCase() === name.toLowerCase()), 'A project with that name already exists.', 409);
+    requireThat(typeof input.description === 'string' && input.description.length <= 2000, 'Specification must be at most 2000 characters.', 400);
+    requireThat(/^\d{4}-\d{2}-\d{2}$/.test(input.eta || '') && Number.isFinite(Date.parse(input.eta)) && new Date(input.eta).toISOString().slice(0, 10) === input.eta, 'Enter a valid project ETA.', 400);
+    const budget = Number(input.budget);
+    requireThat(Number.isFinite(budget) && budget >= 0, 'Budget must be a positive amount or zero.', 400);
+    requireThat(/^[A-Z]{3}$/.test(input.currency || ''), 'Use a three-letter currency code.', 400);
+    requireThat(PROJECT_STATUSES.includes(input.status), 'Select a valid project status.', 400);
+    const changes = { name, clientName: clientNameValue(input.clientName ?? project.clientName), description: input.description.trim(), eta: input.eta, budget, currency: input.currency, status: input.status };
+    const previous = Object.fromEntries(Object.keys(changes).map((key) => [key, project[key] ?? (key === 'status' ? 'Planning' : '')]));
+    Object.assign(project, changes, { updatedAt: now() });
+    if (['Completed', 'Cancelled'].includes(project.status)) {
+      for (const member of project.members) stopTimers(db, member.userId, project.id, `Project ${project.status.toLowerCase()}`);
+    }
+    audit(db, user, project.id, 'Project updated', project.id, previous, changes);
+    return project;
+  }
   if (action === 'users.create') return publicUser(createUser(db, input, user));
   if (action === 'users.deactivate') {
     requireThat(user.role === 'SUPER_ADMIN' && input.userId !== user.id);
     const target = db.users.find((u) => u.id === input.userId);
     requireThat(target, 'User not found.', 404);
     target.active = false;
+    for (const project of db.projects) clearReports(db, user, project, target.id);
+    stopTimers(db, target.id, null, 'Account deactivated');
     db.sessions = db.sessions.filter((s) => s.userId !== target.id);
     audit(db, user, null, 'User deactivated', target.id, true, false);
     return {};
@@ -148,20 +236,21 @@ export function applyAction(db, user, action, input) {
     const budget = Number(input.budget || 0);
     requireThat(Number.isFinite(budget) && budget >= 0, 'Budget must be a positive amount or zero.', 400);
     requireThat(/^[A-Z]{3}$/.test(input.currency || 'INR'), 'Use a three-letter currency code.', 400);
-    const project = { id: id(), name, description: String(input.description || '').slice(0, 2000), eta: input.eta, budget, currency: input.currency || 'INR', managerId: null, members: [], createdAt: now() };
+    const project = { id: id(), name, clientName: clientNameValue(input.clientName), description: String(input.description || '').slice(0, 2000), eta: input.eta, budget, status: 'Planning', currency: input.currency || 'INR', managerId: null, members: [], createdAt: now() };
     db.projects.push(project);
     for (const [name, area] of STANDARD_FOLDERS) {
       const folder = { id: id(), projectId: project.id, parentId: null, name, area, standard: true, readers: [], createdBy: user.id, createdAt: now() };
       db.folders.push(folder);
       audit(db, user, project.id, 'Folder created', folder.id, null, name, area);
     }
-    audit(db, user, project.id, 'Project created', project.id, null, { name, eta: project.eta, budget });
+    audit(db, user, project.id, 'Project created', project.id, null, { name, clientName: project.clientName, eta: project.eta, budget });
     return project;
   }
   if (action === 'projects.member') {
+    requireThat(user.role === 'SUPER_ADMIN');
     const project = projectFor(db, user, input.projectId);
     const target = db.users.find((u) => u.id === input.userId && u.active);
-    requireThat(target && target.role !== 'SUPER_ADMIN', 'Select an active project member.', 400);
+    requireThat(target && (user.role === 'SUPER_ADMIN' || target.role !== 'SUPER_ADMIN'), 'Select an active project member.', 400);
     requireThat(input.eta && Number.isFinite(Date.parse(input.eta)), 'Assignment ETA is required.', 400);
     requireThat(Array.isArray(input.teams), 'Select valid teams.', 400);
     const teams = [...new Set(input.teams)];
@@ -170,29 +259,42 @@ export function applyAction(db, user, action, input) {
     if (existing) requireThat(canAssignMember(user, project, target, existing.teams));
     requireThat(teams.every((t) => ['backend', 'frontend', 'qa'].includes(t)), 'Select valid teams.', 400);
     if (target.role !== 'PROJECT_MANAGER') requireThat(teams.length > 0, 'Select at least one team.', 400);
-    if (['QA_LEAD', 'QA_MEMBER'].includes(target.role)) requireThat(teams.length === 1 && teams[0] === 'qa', 'QA roles belong to the QA team.', 400);
-    if (target.role === 'BACKEND_DEVELOPER') requireThat(teams.length === 1 && teams[0] === 'backend', 'Backend developers belong to the backend team.', 400);
-    if (target.role === 'FRONTEND_DEVELOPER') requireThat(teams.length === 1 && teams[0] === 'frontend', 'Frontend developers belong to the frontend team.', 400);
-    if (target.role === 'TEAM_LEAD') requireThat(!teams.includes('qa'), 'Development leads cannot manage the QA team.', 400);
+    if (user.role !== 'SUPER_ADMIN') {
+      if (['QA_LEAD', 'QA_MEMBER'].includes(target.role)) requireThat(teams.length === 1 && teams[0] === 'qa', 'QA roles belong to the QA team.', 400);
+      if (target.role === 'BACKEND_DEVELOPER') requireThat(teams.length === 1 && teams[0] === 'backend', 'Backend developers belong to the backend team.', 400);
+      if (target.role === 'FRONTEND_DEVELOPER') requireThat(teams.length === 1 && teams[0] === 'frontend', 'Frontend developers belong to the frontend team.', 400);
+      if (target.role === 'TEAM_LEAD') requireThat(!teams.includes('qa'), 'Development leads cannot manage the QA team.', 400);
+    }
     const reason = textValue(input.reason, 'Assignment reason', 500);
     const previous = project.members.find((m) => m.userId === target.id) || null;
+    const reportsToId = input.reportsToId === undefined ? previous?.reportsToId || null : input.reportsToId || null;
+    if (reportsToId) {
+      const supervisor = db.users.find((person) => person.id === reportsToId && person.active);
+      const higherRoles = { SUPER_ADMIN: [], PROJECT_MANAGER: ['SUPER_ADMIN'], TEAM_LEAD: ['SUPER_ADMIN', 'PROJECT_MANAGER'], QA_LEAD: ['SUPER_ADMIN', 'PROJECT_MANAGER'], BACKEND_DEVELOPER: ['SUPER_ADMIN', 'PROJECT_MANAGER', 'TEAM_LEAD', 'QA_LEAD'], FRONTEND_DEVELOPER: ['SUPER_ADMIN', 'PROJECT_MANAGER', 'TEAM_LEAD', 'QA_LEAD'], QA_MEMBER: ['SUPER_ADMIN', 'PROJECT_MANAGER', 'TEAM_LEAD', 'QA_LEAD'] };
+      requireThat(supervisor && higherRoles[target.role].includes(supervisor.role), 'Select an active supervisor with a higher role.', 400);
+      requireThat(supervisor.role === 'SUPER_ADMIN' || project.members.some((member) => member.userId === supervisor.id), 'Supervisor must be assigned to this project.', 400);
+      requireThat(supervisor.id !== target.id && !reportsUnder(project, supervisor.id, target.id), 'Reporting assignments cannot contain a cycle.', 400);
+    }
+    if (previous) stopTimers(db, target.id, project.id, 'Project assignment updated');
     if (target.role === 'PROJECT_MANAGER') {
       const oldManager = project.managerId;
       project.members = project.members.filter((m) => m.userId !== oldManager);
       project.managerId = target.id;
       if (oldManager && oldManager !== target.id) {
+        clearReports(db, user, project, oldManager);
         db.notifications.push({ id: id(), userId: oldManager, projectId: project.id, message: `Your project manager assignment to ${project.name} has ended.`, reason, changedBy: user.id, createdAt: now() });
         audit(db, user, project.id, 'Project manager replaced', project.id, oldManager, target.id);
       }
     }
     project.members = project.members.filter((m) => m.userId !== target.id);
-    const member = { userId: target.id, teams, eta: input.eta };
+    const member = { userId: target.id, teams, eta: input.eta, reportsToId };
     project.members.push(member);
     audit(db, user, project.id, 'Project assignment changed', target.id, previous, { ...member, reason }, teams.length === 1 ? teams[0] : null);
     db.notifications.push({ id: id(), userId: target.id, projectId: project.id, message: `Your assignment to ${project.name} was updated.`, reason, changedBy: user.id, createdAt: now() });
     return member;
   }
   if (action === 'projects.removeMember') {
+    requireThat(user.role === 'SUPER_ADMIN');
     const project = projectFor(db, user, input.projectId);
     const target = db.users.find((u) => u.id === input.userId);
     requireThat(canAssignMember(user, project, target, project.members.find((m) => m.userId === input.userId)?.teams || []));
@@ -200,6 +302,8 @@ export function applyAction(db, user, action, input) {
     const previous = project.members.find((m) => m.userId === input.userId);
     requireThat(previous, 'Member not found.', 404);
     project.members = project.members.filter((m) => m.userId !== input.userId);
+    clearReports(db, user, project, input.userId);
+    stopTimers(db, input.userId, project.id, 'Project access removed');
     if (project.managerId === input.userId) project.managerId = null;
     audit(db, user, project.id, 'Project assignment removed', input.userId, previous, { reason });
     db.notifications.push({ id: id(), userId: input.userId, projectId: project.id, message: `Your assignment to ${project.name} has ended.`, reason, changedBy: user.id, createdAt: now() });

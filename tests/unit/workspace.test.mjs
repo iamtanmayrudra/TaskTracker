@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createUser, applyAction, sessionUser, login, logout, workspaceSnapshot, downloadDocument, transaction, readStore } from '../../src/server/workspace/store.mjs';
-import { ROLES, canUseFolder, canViewProject } from '../../src/features/workspace/domain/policy.mjs';
+import { ROLES, canUseFolder, canViewProject, projectMemberActivity } from '../../src/features/workspace/domain/policy.mjs';
 
 function fixture() {
   const db = { users: [], sessions: [], projects: [], folders: [], documents: [], audit: [], notifications: [], loginAttempts: [] };
@@ -14,18 +14,192 @@ function fixture() {
   const project = applyAction(db, admin, 'projects.create', { name: 'Project A', eta: '2026-12-31', budget: 1000 });
   for (const role of ROLES.filter((r) => r !== 'SUPER_ADMIN')) {
     const teams = role.includes('QA') ? ['qa'] : role.includes('FRONTEND') ? ['frontend'] : role === 'PROJECT_MANAGER' ? [] : ['backend'];
-    applyAction(db, admin, 'projects.member', { projectId: project.id, userId: users[role].id, teams, eta: '2026-12-20', reason: 'Initial assignment' });
+    const supervisorRole = role === 'PROJECT_MANAGER' ? 'SUPER_ADMIN' : role === 'BACKEND_DEVELOPER' ? 'TEAM_LEAD' : role === 'QA_MEMBER' ? 'QA_LEAD' : 'PROJECT_MANAGER';
+    applyAction(db, admin, 'projects.member', { projectId: project.id, userId: users[role].id, teams, reportsToId: users[supervisorRole].id, eta: '2026-12-20', reason: 'Initial assignment' });
   }
   return { db, users, admin, project, folder: (area) => db.folders.find((f) => f.projectId === project.id && f.area === area) };
 }
 function upload(folderId, extra = {}) { return { folderId, name: 'requirements.txt', content: Buffer.from('first version').toString('base64'), size: 13, type: 'Requirements', ...extra }; }
 const forbidden = (fn) => assert.throws(fn, (error) => error.status === 403);
 
+test('explicit reporting assignments isolate leads sharing a team and follow reassignment', () => {
+  const { db, admin, users, project } = fixture();
+  const lead2 = createUser(db, { name: 'Second lead', email: 'lead2@example.test', password: 'test-password-12345', role: 'TEAM_LEAD' }, admin);
+  applyAction(db, admin, 'projects.member', { projectId: project.id, userId: lead2.id, teams: ['backend'], reportsToId: users.PROJECT_MANAGER.id, eta: project.eta, reason: 'Second team' });
+  const dev = users.BACKEND_DEVELOPER;
+  const entry = applyAction(db, dev, 'time.start', { projectId: project.id, team: 'backend' });
+  assert.equal(workspaceSnapshot(db, lead2).directoryUsers.some((u) => u.id === dev.id), false);
+  assert.equal(workspaceSnapshot(db, lead2).users.some((u) => u.id === dev.id), false);
+  assert.equal(workspaceSnapshot(db, lead2).timeEntries.length, 0);
+  applyAction(db, admin, 'projects.member', { projectId: project.id, userId: dev.id, teams: ['backend'], reportsToId: lead2.id, eta: project.eta, reason: 'Reporting change' });
+  assert.equal(workspaceSnapshot(db, users.TEAM_LEAD).directoryUsers.some((u) => u.id === dev.id), false);
+  assert.equal(workspaceSnapshot(db, users.TEAM_LEAD).timeEntries.length, 0);
+  assert.equal(workspaceSnapshot(db, lead2).directoryUsers.some((u) => u.id === dev.id), true);
+  assert.equal(workspaceSnapshot(db, lead2).timeEntries[0].id, entry.id);
+  assert.equal(workspaceSnapshot(db, users.PROJECT_MANAGER).directoryUsers.some((u) => u.id === dev.id), true);
+  assert.equal(db.audit.at(-1).newValue.reportsToId, lead2.id);
+  applyAction(db, admin, 'projects.removeMember', { projectId: project.id, userId: lead2.id, reason: 'Lead removed' });
+  assert.equal(project.members.find((m) => m.userId === dev.id).reportsToId, null);
+  assert.equal(workspaceSnapshot(db, users.PROJECT_MANAGER).directoryUsers.some((u) => u.id === dev.id), false);
+});
+
+test('reporting assignment rejects invalid supervisors and supports unassigned existing resources', () => {
+  const { db, admin, users, project } = fixture();
+  const outsider = createUser(db, { name: 'Outside lead', email: 'outside-lead@example.test', password: 'test-password-12345', role: 'TEAM_LEAD' }, admin);
+  const input = { projectId: project.id, userId: users.BACKEND_DEVELOPER.id, teams: ['backend'], eta: project.eta, reason: 'Supervisor selection' };
+  for (const reportsToId of [users.BACKEND_DEVELOPER.id, users.QA_MEMBER.id, 'missing']) assert.throws(() => applyAction(db, admin, 'projects.member', { ...input, reportsToId }), /higher role/);
+  assert.throws(() => applyAction(db, admin, 'projects.member', { ...input, reportsToId: outsider.id }), /assigned to this project/);
+  applyAction(db, admin, 'projects.member', { ...input, reportsToId: '' });
+  assert.equal(workspaceSnapshot(db, users.PROJECT_MANAGER).directoryUsers.some((u) => u.id === input.userId), false);
+  assert.equal(workspaceSnapshot(db, admin).directoryUsers.some((u) => u.id === input.userId), true);
+});
+
+test('only super admin can add or remove project membership', () => {
+  const { db, users, project } = fixture();
+  for (const role of ROLES.filter((role) => role !== 'SUPER_ADMIN')) {
+    forbidden(() => applyAction(db, users[role], 'projects.member', { projectId: project.id, userId: users.BACKEND_DEVELOPER.id, teams: ['backend'], eta: '2026-12-01', reason: 'Assignment' }));
+    forbidden(() => applyAction(db, users[role], 'projects.removeMember', { projectId: project.id, userId: users.BACKEND_DEVELOPER.id, reason: 'Removal' }));
+    assert.equal(workspaceSnapshot(db, users[role]).projects[0].canAssign, false);
+  }
+});
+
+test('timers use server timestamps, allow one running entry, and enforce hierarchy visibility', () => {
+  const { db, admin, users, project } = fixture();
+  const dev = users.BACKEND_DEVELOPER;
+  const input = { projectId: project.id, team: 'backend', note: 'API implementation', startedAt: '2000-01-01' };
+  const entry = applyAction(db, dev, 'time.start', input);
+  assert.notEqual(entry.startedAt, input.startedAt);
+  assert.equal(entry.userId, dev.id);
+  assert.throws(() => applyAction(db, dev, 'time.start', input), (error) => error.status === 409);
+  forbidden(() => applyAction(db, admin, 'time.start', input));
+  forbidden(() => applyAction(db, users.FRONTEND_DEVELOPER, 'time.start', input));
+  for (const role of ['SUPER_ADMIN', 'PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER']) assert.equal(workspaceSnapshot(db, users[role]).timeEntries.length, 1, role);
+  for (const role of ['FRONTEND_DEVELOPER', 'QA_MEMBER', 'QA_LEAD']) assert.equal(workspaceSnapshot(db, users[role]).timeEntries.length, 0, role);
+  forbidden(() => applyAction(db, users.FRONTEND_DEVELOPER, 'time.stop', { entryId: entry.id }));
+  applyAction(db, dev, 'time.stop', { entryId: entry.id, endedAt: '2000-01-01' });
+  assert.ok(Date.parse(entry.endedAt) >= Date.parse(entry.startedAt));
+  const endedAt = entry.endedAt;
+  applyAction(db, dev, 'time.stop', { entryId: entry.id });
+  assert.equal(entry.endedAt, endedAt);
+  const other = applyAction(db, admin, 'projects.create', { name: 'Unassigned timer project', eta: '2026-12-31' });
+  forbidden(() => applyAction(db, dev, 'time.start', { ...input, projectId: other.id }));
+});
+
+test('assignment changes and deactivation stop running timers without losing history', () => {
+  const { db, admin, users, project } = fixture();
+  const dev = users.BACKEND_DEVELOPER;
+  const start = () => applyAction(db, dev, 'time.start', { projectId: project.id, team: 'backend', note: '' });
+  const first = start();
+  applyAction(db, admin, 'projects.member', { projectId: project.id, userId: dev.id, teams: ['backend', 'qa'], eta: project.eta, reason: 'Team change' });
+  assert.equal(first.stopReason, 'Project assignment updated');
+  const second = start();
+  applyAction(db, admin, 'projects.removeMember', { projectId: project.id, userId: dev.id, reason: 'Project ended' });
+  assert.ok(second.endedAt);
+  assert.equal(workspaceSnapshot(db, dev).timeEntries.length, 2);
+  forbidden(start);
+  applyAction(db, admin, 'projects.member', { projectId: project.id, userId: dev.id, teams: ['backend'], eta: project.eta, reason: 'Return' });
+  const third = start();
+  applyAction(db, admin, 'users.deactivate', { userId: dev.id });
+  assert.equal(third.stopReason, 'Account deactivated');
+  assert.ok(third.endedAt);
+});
+
+test('user directory is scoped to managed projects and assigned lead teams', () => {
+  const { db, users, admin, project } = fixture();
+  const outsider = createUser(db, { name: 'Outside developer', email: 'outside@example.test', password: 'test-password-12345', role: 'BACKEND_DEVELOPER' }, admin);
+  const other = applyAction(db, admin, 'projects.create', { name: 'Other project', eta: '2026-12-31' });
+  applyAction(db, admin, 'projects.member', { projectId: other.id, userId: outsider.id, teams: ['backend'], eta: '2026-12-20', reason: 'Outside scope' });
+  assert.equal(workspaceSnapshot(db, admin).directoryUsers.length, db.users.length);
+  const pm = workspaceSnapshot(db, users.PROJECT_MANAGER).directoryUsers;
+  assert.equal(pm.some((u) => u.id === outsider.id), false);
+  assert.equal(pm.length, project.members.length);
+  const lead = workspaceSnapshot(db, users.TEAM_LEAD).directoryUsers;
+  assert.deepEqual(new Set(lead.map((u) => u.id)), new Set([users.TEAM_LEAD.id, users.BACKEND_DEVELOPER.id]));
+  assert.equal(lead.every((u) => u.assignments.every((a) => a.projectId === project.id && a.teams.every((t) => t === 'backend'))), true);
+  assert.equal(workspaceSnapshot(db, users.BACKEND_DEVELOPER).directoryUsers.length, 0);
+  applyAction(db, admin, 'projects.removeMember', { projectId: project.id, userId: users.BACKEND_DEVELOPER.id, reason: 'Reassigned elsewhere' });
+  assert.equal(workspaceSnapshot(db, users.TEAM_LEAD).directoryUsers.some((u) => u.id === users.BACKEND_DEVELOPER.id), false);
+});
+
+test('super admin can assign every role across teams while leads retain assignment limits', () => {
+  const { db, users, admin, project } = fixture();
+  for (const role of ROLES) {
+    const member = applyAction(db, admin, 'projects.member', { projectId: project.id, userId: users[role].id, teams: ['backend', 'frontend', 'qa'], eta: '2026-12-20', reason: 'Cross-team resource' });
+    assert.deepEqual(member.teams, ['backend', 'frontend', 'qa']);
+  }
+  assert.throws(() => applyAction(db, admin, 'projects.member', { projectId: project.id, userId: users.QA_MEMBER.id, teams: ['unknown'], eta: '2026-12-20', reason: 'Invalid team' }), /valid teams/);
+  forbidden(() => applyAction(db, users.TEAM_LEAD, 'projects.member', { projectId: project.id, userId: admin.id, teams: ['backend'], eta: '2026-12-20', reason: 'Cannot assign admin' }));
+});
+
+test('activity tab shows only assigned project members and excludes administrator activity', () => {
+  const project = { id: 'project-a', members: [{ userId: 'dev' }, { userId: 'pm' }, { userId: 'admin' }] };
+  const events = [
+    { id: 1, projectId: 'project-a', userId: 'dev', role: 'BACKEND_DEVELOPER' },
+    { id: 2, projectId: 'project-a', userId: 'pm', role: 'PROJECT_MANAGER' },
+    { id: 3, projectId: 'project-a', userId: 'admin', role: 'SUPER_ADMIN' },
+    { id: 4, projectId: 'project-a', userId: 'former', role: 'QA_MEMBER' },
+    { id: 5, projectId: 'project-b', userId: 'dev', role: 'BACKEND_DEVELOPER' },
+    { id: 6, projectId: null, userId: 'dev', role: 'BACKEND_DEVELOPER' },
+    { id: 7, projectId: 'project-a', userId: 'admin', role: 'ADMIN' },
+  ];
+  assert.deepEqual(projectMemberActivity(events, project).map((event) => event.id), [1, 2]);
+  assert.deepEqual(projectMemberActivity(events, { ...project, members: [] }), []);
+  assert.deepEqual(projectMemberActivity(events, null), []);
+});
+
+test('every role can edit its own profile without changing authority or another user', () => {
+  const { db, users } = fixture();
+  for (const role of ROLES) {
+    const user = users[role];
+    const result = applyAction(db, user, 'users.profile', { name: 'Updated name', skills: 'React, Node.js', avatar: '', role: 'SUPER_ADMIN', active: false });
+    assert.equal(result.name, 'Updated name');
+    assert.equal(result.skills, 'React, Node.js');
+    assert.equal(user.role, role);
+    assert.equal(user.active, true);
+    assert.equal(result.passwordHash, undefined);
+    forbidden(() => applyAction(db, user, 'users.profile', { userId: 'another-user', name: 'Other', skills: '' }));
+    assert.throws(() => applyAction(db, user, 'users.profile', { name: 'Other', skills: '', avatar: 'data:image/svg+xml;base64,AAAA' }), /JPEG/);
+  }
+});
+
+test('only super admin updates project specifications and lifecycle with validation and audit', () => {
+  const { db, users, admin, project } = fixture();
+  const input = { projectId: project.id, name: 'Updated project', description: 'New specification', eta: '2027-01-31', budget: 2500, currency: 'USD', status: 'On Hold' };
+  for (const role of ROLES.filter((role) => role !== 'SUPER_ADMIN')) forbidden(() => applyAction(db, users[role], 'projects.update', input));
+  assert.throws(() => applyAction(db, admin, 'projects.update', { ...input, status: 'Invalid' }), /valid project status/);
+  assert.throws(() => applyAction(db, admin, 'projects.update', { ...input, eta: '2027-02-31' }), /valid project ETA/);
+  const oldMemberEta = project.members[0].eta;
+  applyAction(db, admin, 'projects.update', input);
+  assert.equal(project.description, input.description);
+  assert.equal(project.status, 'On Hold');
+  assert.equal(project.members[0].eta, oldMemberEta);
+  assert.equal(db.audit.at(-1).action, 'Project updated');
+  assert.equal(db.audit.at(-1).oldValue.name, 'Project A');
+  assert.equal(workspaceSnapshot(db, admin).projectStatuses.includes('Completed'), true);
+});
+
 test('project creation generates all eleven protected folders and refuses duplicate names', () => {
   const { db, admin, project, folder } = fixture();
   assert.equal(db.folders.filter((f) => f.projectId === project.id).length, 11);
   assert.throws(() => applyAction(db, admin, 'folders.rename', { folderId: folder('management').id, name: 'New' }), /cannot be renamed/);
   assert.throws(() => applyAction(db, admin, 'projects.create', { name: 'project a', eta: '2026-12-31' }), /already exists/);
+});
+
+test('client names persist on projects, can be edited or cleared, and reject invalid input', () => {
+  const { db, admin } = fixture();
+  const project = applyAction(db, admin, 'projects.create', { name: 'Client project', clientName: '  Acme Corporation  ', eta: '2026-12-31' });
+  assert.equal(project.clientName, 'Acme Corporation');
+  assert.equal(workspaceSnapshot(db, admin).projects.find((p) => p.id === project.id).clientName, 'Acme Corporation');
+  const update = { projectId: project.id, name: project.name, description: '', eta: project.eta, budget: 0, currency: 'INR', status: 'Planning' };
+  applyAction(db, admin, 'projects.update', update);
+  assert.equal(project.clientName, 'Acme Corporation');
+  applyAction(db, admin, 'projects.update', { ...update, clientName: 'New client' });
+  assert.equal(db.audit.at(-1).oldValue.clientName, 'Acme Corporation');
+  assert.equal(project.clientName, 'New client');
+  applyAction(db, admin, 'projects.update', { ...update, clientName: '' });
+  assert.equal(project.clientName, '');
+  assert.throws(() => applyAction(db, admin, 'projects.update', { ...update, clientName: 'x'.repeat(161) }), /Client name/);
+  assert.throws(() => applyAction(db, admin, 'projects.create', { name: 'Bad client', clientName: {}, eta: '2026-12-31' }), /Client name/);
 });
 test('all seven roles are project scoped and deny access to an unrelated project', () => {
   const { db, admin, users } = fixture();
@@ -54,7 +228,7 @@ test('new authority matrix prevents PM assigning developers and leads assigning 
   const { db, users, project } = fixture();
   const input = { projectId: project.id, userId: users.BACKEND_DEVELOPER.id, teams: ['backend'], eta: '2026-12-01', reason: 'Work assigned' };
   forbidden(() => applyAction(db, users.PROJECT_MANAGER, 'projects.member', input));
-  assert.doesNotThrow(() => applyAction(db, users.TEAM_LEAD, 'projects.member', input));
+  for (const role of ROLES.filter((role) => role !== 'SUPER_ADMIN')) forbidden(() => applyAction(db, users[role], 'projects.member', input));
   forbidden(() => applyAction(db, users.QA_LEAD, 'projects.member', input));
   forbidden(() => applyAction(db, users.TEAM_LEAD, 'projects.member', { ...input, userId: users.FRONTEND_DEVELOPER.id, teams: ['frontend'] }));
   forbidden(() => applyAction(db, users.PROJECT_MANAGER, 'projects.member', { ...input, userId: users.PROJECT_MANAGER.id, teams: [] }));
@@ -100,7 +274,7 @@ test('restore cannot create duplicate active documents', () => {
 test('task reassignment revokes old assignee access immediately and preserves attribution and nested evidence', () => {
   const { db, admin, users, project, folder } = fixture();
   const dev2 = createUser(db, { name: 'Second developer', email: 'second@example.test', password: 'test-password-12345', role: 'BACKEND_DEVELOPER' }, admin);
-  applyAction(db, users.TEAM_LEAD, 'projects.member', { projectId: project.id, userId: dev2.id, teams: ['backend'], eta: '2026-12-01', reason: 'New team member' });
+  applyAction(db, admin, 'projects.member', { projectId: project.id, userId: dev2.id, teams: ['backend'], reportsToId: users.TEAM_LEAD.id, eta: '2026-12-01', reason: 'New team member' });
   const task = applyAction(db, users.TEAM_LEAD, 'folders.create', { parentId: folder('tasks').id, name: 'TASK-001_Login_API', taskId: 'TASK-001', team: 'backend', assigneeId: users.BACKEND_DEVELOPER.id, eta: '2026-12-01' });
   const nested = applyAction(db, users.BACKEND_DEVELOPER, 'folders.create', { parentId: task.id, name: 'Evidence' });
   const doc = applyAction(db, users.BACKEND_DEVELOPER, 'documents.upload', upload(nested.id));

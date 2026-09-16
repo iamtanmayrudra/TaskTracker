@@ -1,0 +1,12 @@
+'use client';
+
+import Select from '@/components/forms/select';
+import UserIdentity from '@/components/user-identity';
+
+export default function TeamManagement({ data, project, onProject, onAssign, onRemove }) {
+  return <section className="space-y-5">
+    <div><h2 className="text-lg font-bold">Team management</h2><p className="mt-1 text-sm text-slate-500">Control who works on each project, their reporting manager, team scope, and assignment ETA.</p></div>
+    <div className="flex flex-wrap items-end gap-4 rounded-2xl border border-slate-200 bg-white p-5"><label className="min-w-48 flex-1 text-sm font-semibold text-slate-700">Project<Select searchable aria-label="Team management project" className="field mt-2" value={project?.id || ''} onChange={(event) => onProject(event.target.value)}><option value="" disabled>Select project</option>{data.projects.map((item) => <option key={item.id} value={item.id} data-search={`${item.name} ${item.clientName || ''}`}>{item.name}</option>)}</Select></label><button disabled={!project} onClick={() => onAssign()} className="rounded-xl bg-indigo-600 px-4 py-3 text-sm font-bold text-white disabled:opacity-50">Assign resource</button></div>
+    {!project ? <p className="text-sm text-slate-500">Create a project to start assigning resources.</p> : !project.members.length ? <p className="rounded-xl border border-dashed border-slate-200 p-8 text-center text-sm text-slate-500">No resources assigned to this project.</p> : <div className="space-y-3">{project.members.map((member) => <article key={member.userId} className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4"><div><UserIdentity user={data.users.find((user) => user.id === member.userId)} /><p className="mt-2 text-xs text-slate-500"><span className="block mb-1 font-semibold text-indigo-600">Reports to: {data.users.find((user) => user.id === member.reportsToId)?.name || 'Unassigned'}</span>{member.teams.join(', ') || 'Project management'} · ETA {member.eta}</p></div><div className="flex gap-2"><button onClick={() => onAssign(member)} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-indigo-700">Edit assignment</button><button onClick={() => onRemove(member)} className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-600">Remove access</button></div></article>)}</div>}
+  </section>;
+}
