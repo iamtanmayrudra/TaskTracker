@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
+import { TASK_PRIORITIES } from '../../features/workspace/domain/tasks.mjs';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, PROJECT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser, userDirectory, reportsUnder, canViewTeamMember } from '../../features/workspace/domain/policy.mjs';
 
@@ -33,7 +34,7 @@ function visibleTimeEntries(db, user) {
     return canViewTeamMember(user, project, entry.userId);
   }).map((entry) => ({ ...entry, user: publicUser(db.users.find((u) => u.id === entry.userId)), projectName: db.projects.find((p) => p.id === entry.projectId)?.name || entry.projectName })).reverse();
 }
-const emptyStore = () => ({ version: 1, users: [], sessions: [], projects: [], folders: [], documents: [], audit: [], notifications: [], loginAttempts: [] });
+const emptyStore = () => ({ version: 1, users: [], sessions: [], projects: [], folders: [], documents: [], tasks: [], audit: [], notifications: [], loginAttempts: [] });
 export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DIR || path.join(process.cwd(), '.mytask-data')); }
 export async function readStore() {
   try { return JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8')); }
@@ -151,12 +152,74 @@ export function workspaceSnapshot(db, user) {
     projects: projects.map((p) => ({ ...p, members: p.members.filter((m) => canViewTeamMember(user, p, m.userId)), budget: ['SUPER_ADMIN', 'PROJECT_MANAGER'].includes(user.role) ? p.budget : undefined, canManage: managesProject(user, p), canAssign: user.role === 'SUPER_ADMIN' })),
     folders: folders.map((f) => ({ ...f, permissions: Object.fromEntries(['view', 'download', 'upload', 'create', 'rename', 'move', 'approve', 'archive', 'permissions', 'comment'].map((action) => [action, canUseFolder(user, projects.find((p) => p.id === f.projectId), f, action)])) })),
     documents: db.documents.filter((d) => folderIds.has(d.folderId)).map(safeDocument),
+    tasks: (db.tasks || []).filter((task) => projectIds.has(task.projectId)).map((task) => ({ ...task, creatorName: db.users.find((person) => person.id === task.createdBy)?.name || 'Former member' })),
     audit: db.audit.filter((e) => user.role === 'SUPER_ADMIN' || (e.projectId && canViewAudit(user, projects.find((p) => p.id === e.projectId), e))).slice(-300).reverse(),
     notifications: db.notifications.filter((n) => n.userId === user.id).slice(-30).reverse(),
   };
 }
 
 export function applyAction(db, user, action, input) {
+  if (action === 'users.resetPassword') {
+    requireThat(user.active && user.role === 'SUPER_ADMIN');
+    const target = db.users.find((person) => person.id === input.userId);
+    requireThat(target, 'User not found.', 404);
+    requireThat(typeof input.password === 'string' && input.password.length >= 12 && input.password.length <= 128, 'Password must contain 12–128 characters.', 400);
+    requireThat(input.password === input.confirmPassword, 'Passwords do not match.', 400);
+    const salt = randomBytes(16).toString('hex');
+    const passwordHash = scryptSync(input.password, salt, 64).toString('hex');
+    Object.assign(target, { salt, passwordHash });
+    db.sessions = db.sessions.filter((session) => session.userId !== target.id);
+    db.loginAttempts = (db.loginAttempts || []).filter((attempt) => attempt.email !== target.email);
+    audit(db, user, null, 'Password reset', target.id);
+    return { ok: true };
+  }
+  if (action === 'tasks.create') {
+    requireThat(['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role), 'Only project managers, team leads, and developers can create tasks.');
+    const project = projectFor(db, user, input.projectId);
+    const title = textValue(input.title, 'Task title', 160);
+    const description = input.description ?? '';
+    requireThat(typeof description === 'string' && description.length <= 1000, 'Task description must be at most 1000 characters.', 400);
+    requireThat(TASK_PRIORITIES.includes(input.priority), 'Select a valid task priority.', 400);
+    requireThat(typeof input.eta === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.eta) && Number.isFinite(Date.parse(input.eta)) && new Date(input.eta).toISOString().slice(0, 10) === input.eta, 'Enter a valid task ETA.', 400);
+    const task = { id: id(), projectId: project.id, title, description: description.trim(), priority: input.priority, eta: input.eta, status: 'New Task', order: (db.tasks || []).filter((entry) => entry.projectId === project.id && entry.status === 'New Task').length, createdBy: user.id, createdAt: now(), updatedAt: now() };
+    (db.tasks ||= []).push(task);
+    audit(db, user, project.id, 'Task created', task.id, null, { title: task.title, status: task.status, priority: task.priority, eta: task.eta });
+    return task;
+  }
+  if (action === 'tasks.priority') {
+    requireThat(user.active && ['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role));
+    const task = (db.tasks || []).find((entry) => entry.id === input.taskId);
+    requireThat(task, 'Task not found.', 404);
+    const project = projectFor(db, user, task.projectId);
+    requireThat(TASK_PRIORITIES.includes(input.priority), 'Select a valid task priority.', 400);
+    const previous = task.priority || 'Medium';
+    task.priority = input.priority;
+    task.updatedAt = now();
+    audit(db, user, project.id, 'Task priority changed', task.id, previous, task.priority);
+    return task;
+  }
+  if (action === 'tasks.status') {
+    requireThat(['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role), 'You do not have permission to move tasks.');
+    const task = (db.tasks || []).find((entry) => entry.id === input.taskId);
+    requireThat(task, 'Task not found.', 404);
+    const project = projectFor(db, user, task.projectId);
+    requireThat(['New Task', 'In progress', 'Cancel', 'Completed'].includes(input.status), 'Select a valid task status.', 400);
+    const previous = task.status; task.status = input.status; task.order = (db.tasks || []).filter((entry) => entry.projectId === project.id && entry.status === input.status && entry.id !== task.id).length; task.updatedAt = now();
+    audit(db, user, project.id, 'Task status changed', task.id, previous, task.status);
+    return task;
+  }
+  if (action === 'tasks.reorder') {
+    requireThat(user.active && ['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role));
+    requireThat(Array.isArray(input.taskIds) && input.taskIds.length <= 1000, 'Select a valid task order.', 400);
+    const first = (db.tasks || []).find((entry) => entry.id === input.taskIds[0]);
+    requireThat(first, 'Task not found.', 404);
+    const project = projectFor(db, user, first.projectId);
+    const tasks = db.tasks.filter((entry) => entry.projectId === project.id && entry.status === first.status);
+    requireThat(tasks.length === input.taskIds.length && input.taskIds.every((taskId) => tasks.some((task) => task.id === taskId)), 'Tasks must belong to the same column.', 400);
+    input.taskIds.forEach((taskId, order) => { db.tasks.find((entry) => entry.id === taskId).order = order; });
+    audit(db, user, project.id, 'Task order changed', first.id, null, input.taskIds);
+    return { ok: true };
+  }
   if (action === 'time.start') {
     requireThat(user.active && timerRoles.includes(user.role));
     const project = projectFor(db, user, input.projectId);

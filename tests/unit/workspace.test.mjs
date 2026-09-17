@@ -22,6 +22,35 @@ function fixture() {
 function upload(folderId, extra = {}) { return { folderId, name: 'requirements.txt', content: Buffer.from('first version').toString('base64'), size: 13, type: 'Requirements', ...extra }; }
 const forbidden = (fn) => assert.throws(fn, (error) => error.status === 403);
 
+test('admin password reset enforces authorization, validates input, revokes sessions and never exposes credentials', () => {
+  const { db, admin, users } = fixture();
+  const target = users.BACKEND_DEVELOPER;
+  const oldToken = login(db, target.email, 'test-password-12345').token;
+  const adminToken = login(db, admin.email, 'test-password-12345').token;
+  const password = 'replacement-password-123';
+  const input = { userId: target.id, password, confirmPassword: password };
+  const oldHash = target.passwordHash;
+  for (const role of ROLES.filter((role) => role !== 'SUPER_ADMIN')) forbidden(() => applyAction(db, users[role], 'users.resetPassword', input));
+  for (const invalid of ['', 'short', 'x'.repeat(129), null]) assert.throws(() => applyAction(db, admin, 'users.resetPassword', { ...input, password: invalid }), /12–128/);
+  assert.throws(() => applyAction(db, admin, 'users.resetPassword', { ...input, confirmPassword: 'different' }), /do not match/);
+  assert.throws(() => applyAction(db, admin, 'users.resetPassword', { ...input, userId: 'missing' }), /not found/);
+  assert.equal(target.passwordHash, oldHash);
+  assert.equal(sessionUser(db, oldToken).id, target.id);
+  assert.deepEqual(applyAction(db, admin, 'users.resetPassword', input), { ok: true });
+  assert.notEqual(target.passwordHash, oldHash);
+  assert.throws(() => sessionUser(db, oldToken), /sign in/);
+  assert.equal(sessionUser(db, adminToken).id, admin.id);
+  assert.equal(login(db, target.email, 'test-password-12345').status, 401);
+  assert.equal(login(db, target.email, password).user.id, target.id);
+  const snapshot = JSON.stringify(workspaceSnapshot(db, admin));
+  for (const secret of [password, target.passwordHash, target.salt]) {
+    assert.equal(snapshot.includes(secret), false);
+    assert.equal(JSON.stringify(db.audit).includes(secret), false);
+  }
+  applyAction(db, admin, 'users.resetPassword', { ...input, userId: admin.id });
+  assert.throws(() => sessionUser(db, adminToken), /sign in/);
+});
+
 test('explicit reporting assignments isolate leads sharing a team and follow reassignment', () => {
   const { db, admin, users, project } = fixture();
   const lead2 = createUser(db, { name: 'Second lead', email: 'lead2@example.test', password: 'test-password-12345', role: 'TEAM_LEAD' }, admin);
