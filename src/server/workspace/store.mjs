@@ -152,7 +152,7 @@ export function workspaceSnapshot(db, user) {
     projects: projects.map((p) => ({ ...p, members: p.members.filter((m) => canViewTeamMember(user, p, m.userId)), budget: ['SUPER_ADMIN', 'PROJECT_MANAGER'].includes(user.role) ? p.budget : undefined, canManage: managesProject(user, p), canAssign: user.role === 'SUPER_ADMIN' })),
     folders: folders.map((f) => ({ ...f, permissions: Object.fromEntries(['view', 'download', 'upload', 'create', 'rename', 'move', 'approve', 'archive', 'permissions', 'comment'].map((action) => [action, canUseFolder(user, projects.find((p) => p.id === f.projectId), f, action)])) })),
     documents: db.documents.filter((d) => folderIds.has(d.folderId)).map(safeDocument),
-    tasks: (db.tasks || []).filter((task) => projectIds.has(task.projectId)).map((task) => ({ ...task, creatorName: db.users.find((person) => person.id === task.createdBy)?.name || 'Former member' })),
+    tasks: (db.tasks || []).filter((task) => projectIds.has(task.projectId)).map((task) => ({ ...task, creatorName: db.users.find((person) => person.id === task.createdBy)?.name || 'Former member', assigneeName: db.users.find((person) => person.id === task.assigneeId)?.name || '', comments: (task.comments || []).map((comment) => ({ ...comment, userName: db.users.find((person) => person.id === comment.userId)?.name || 'Former member' })) })),
     audit: db.audit.filter((e) => user.role === 'SUPER_ADMIN' || (e.projectId && canViewAudit(user, projects.find((p) => p.id === e.projectId), e))).slice(-300).reverse(),
     notifications: db.notifications.filter((n) => n.userId === user.id).slice(-30).reverse(),
   };
@@ -181,10 +181,28 @@ export function applyAction(db, user, action, input) {
     requireThat(typeof description === 'string' && description.length <= 1000, 'Task description must be at most 1000 characters.', 400);
     requireThat(TASK_PRIORITIES.includes(input.priority), 'Select a valid task priority.', 400);
     requireThat(typeof input.eta === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.eta) && Number.isFinite(Date.parse(input.eta)) && new Date(input.eta).toISOString().slice(0, 10) === input.eta, 'Enter a valid task ETA.', 400);
-    const task = { id: id(), projectId: project.id, title, description: description.trim(), priority: input.priority, eta: input.eta, status: 'New Task', order: (db.tasks || []).filter((entry) => entry.projectId === project.id && entry.status === 'New Task').length, createdBy: user.id, createdAt: now(), updatedAt: now() };
+    const task = { id: id(), projectId: project.id, title, description: description.trim(), priority: input.priority, eta: input.eta, assigneeId: null, comments: [], status: 'New Task', order: (db.tasks || []).filter((entry) => entry.projectId === project.id && entry.status === 'New Task').length, createdBy: user.id, createdAt: now(), updatedAt: now() };
     (db.tasks ||= []).push(task);
     audit(db, user, project.id, 'Task created', task.id, null, { title: task.title, status: task.status, priority: task.priority, eta: task.eta });
     return task;
+  }
+  if (action === 'tasks.edit') {
+    requireThat(user.active && ['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role));
+    const task = (db.tasks || []).find((entry) => entry.id === input.taskId); requireThat(task, 'Task not found.', 404);
+    const project = projectFor(db, user, task.projectId); const title = textValue(input.title, 'Task title', 160); const description = input.description ?? '';
+    requireThat(typeof description === 'string' && description.length <= 1000, 'Task description must be at most 1000 characters.', 400); requireThat(TASK_PRIORITIES.includes(input.priority), 'Select a valid task priority.', 400);
+    requireThat(/^\d{4}-\d{2}-\d{2}$/.test(input.eta) && Number.isFinite(Date.parse(input.eta)), 'Enter a valid task ETA.', 400);
+    Object.assign(task, { title, description: description.trim(), priority: input.priority, eta: input.eta, updatedAt: now() });
+    if (input.assigneeId !== undefined) { requireThat(['PROJECT_MANAGER', 'TEAM_LEAD'].includes(user.role), 'Only project managers and team leads can assign tasks.'); const member = input.assigneeId ? project.members.find((entry) => entry.userId === input.assigneeId) : null; requireThat(!input.assigneeId || member, 'Select a project member.', 400); task.assigneeId = member?.userId || null; }
+    audit(db, user, project.id, 'Task updated', task.id); return task;
+  }
+  if (action === 'tasks.assign') {
+    requireThat(user.active && ['PROJECT_MANAGER', 'TEAM_LEAD'].includes(user.role)); const task = (db.tasks || []).find((entry) => entry.id === input.taskId); requireThat(task, 'Task not found.', 404); const project = projectFor(db, user, task.projectId);
+    const member = project.members.find((entry) => entry.userId === input.assigneeId); requireThat(member, 'Select a project member.', 400); task.assigneeId = member.userId; task.updatedAt = now(); audit(db, user, project.id, 'Task assigned', task.id, null, member.userId); return task;
+  }
+  if (action === 'tasks.comment') {
+    const task = (db.tasks || []).find((entry) => entry.id === input.taskId); requireThat(task, 'Task not found.', 404); const project = projectFor(db, user, task.projectId);
+    requireThat(user.id === task.assigneeId || ['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role), 'Only assigned users can comment on this task.'); const text = textValue(input.text, 'Comment', 2000); const comment = { id: id(), userId: user.id, text, createdAt: now() }; (task.comments ||= []).push(comment); audit(db, user, project.id, 'Task comment added', task.id, null, comment.id); return comment;
   }
   if (action === 'tasks.priority') {
     requireThat(user.active && ['PROJECT_MANAGER', 'TEAM_LEAD', 'BACKEND_DEVELOPER', 'FRONTEND_DEVELOPER'].includes(user.role));
