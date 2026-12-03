@@ -68,6 +68,9 @@ function seedAdminFromEnvironment(db) {
   return db;
 }
 async function loadStore() {
+  // On Vercel each request can hit a different instance with its own empty /tmp, which breaks sign-in (sessions vanish).
+  // Fail loudly instead of silently losing accounts, unless a data directory was explicitly chosen.
+  if (process.env.VERCEL && !redisConfig() && !process.env.MYTASK_DATA_DIR) throw new WorkspaceError('Persistent storage is not configured. Connect an Upstash Redis database to this Vercel project, then redeploy.', 503);
   if (redisConfig()) { const raw = await redis(['GET', REDIS_KEY()]); return raw ? JSON.parse(raw) : emptyStore(); }
   try { return JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return emptyStore(); throw error; }
