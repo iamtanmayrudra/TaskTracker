@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile, rename, rm, rmdir } from 'node:fs/promises';
 import path from 'node:path';
 import { TASK_PRIORITIES } from '../../features/workspace/domain/tasks.mjs';
-import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash, createHmac } from 'node:crypto';
 import { ROLES, STANDARD_FOLDERS, DOCUMENT_STATUSES, PROJECT_STATUSES, canViewProject, managesProject, canUseFolder, canViewAudit, canAssignMember, membership, publicUser, userDirectory, reportsUnder, canViewTeamMember } from '../../features/workspace/domain/policy.mjs';
 
 export class WorkspaceError extends Error {
@@ -57,6 +57,26 @@ async function redis(command) {
   if (!response.ok || data.error) throw new WorkspaceError('Storage is unavailable. Please try again.', 503);
   return data.result;
 }
+// TEMPORARY test account: a fixed Super Admin whose password is stored only as a scrypt hash. Its session is a signed,
+// stateless cookie, so sign-in works on serverless hosts even when the store is empty or not shared between instances.
+// Remove this block (or set MYTASK_STATIC_LOGIN=false) before real use. Set MYTASK_SESSION_SECRET to harden the cookie.
+const STATIC_ADMIN = { name: 'Tanmay Rudra', email: 'tanmay.rudra@codeclouds.in', salt: '7a6c34a336976351de7c9ea8216fd10c', passwordHash: '2a7a04adb43840838e256185650dea2d469bb260bfa7ab00aaaeed310199e8dfdc20fddc7b2bebe7da19ed060a126eb607a02f0b7970592c8c006438b0592fb3' };
+const staticLoginEnabled = () => String(process.env.MYTASK_STATIC_LOGIN ?? 'true').trim().toLowerCase() !== 'false';
+const staticSecret = () => process.env.MYTASK_SESSION_SECRET || `mytask-static-session:${STATIC_ADMIN.passwordHash}`;
+const staticSignature = (expiresAt) => createHmac('sha256', staticSecret()).update(`${STATIC_ADMIN.email}|${expiresAt}`).digest('hex');
+function seedStaticAdmin(db) {
+  if (!staticLoginEnabled() || db.users.some((u) => u.email === STATIC_ADMIN.email)) return db;
+  db.users.push({ id: 'static-super-admin', name: STATIC_ADMIN.name, email: STATIC_ADMIN.email, role: 'SUPER_ADMIN', active: true, salt: STATIC_ADMIN.salt, passwordHash: STATIC_ADMIN.passwordHash, createdAt: '2026-01-01T00:00:00.000Z' });
+  return db;
+}
+function staticSessionUser(db, token) {
+  const [prefix, expires, signature] = String(token || '').split('.');
+  if (prefix !== 'static' || !staticLoginEnabled() || !(Number(expires) > Date.now()) || !signature) return null;
+  const expected = Buffer.from(staticSignature(expires), 'hex');
+  const given = Buffer.from(signature, 'hex');
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
+  return db.users.find((u) => u.email === STATIC_ADMIN.email && u.role === 'SUPER_ADMIN' && u.active) || null;
+}
 // Optional environment-provisioned Super Admin for hosts where the file store starts empty (e.g. a fresh deploy).
 // Applies only while the workspace has no users; the password comes from the server environment, never source code.
 function seedAdminFromEnvironment(db) {
@@ -69,14 +89,15 @@ function seedAdminFromEnvironment(db) {
   return db;
 }
 async function loadStore() {
-  // On Vercel each request can hit a different instance with its own empty /tmp, which breaks sign-in (sessions vanish).
-  // Fail loudly instead of silently losing accounts, unless a data directory was explicitly chosen.
-  if (process.env.VERCEL && !redisConfig() && !process.env.MYTASK_DATA_DIR) throw new WorkspaceError('Persistent storage is not configured. Connect an Upstash Redis database to this Vercel project, then redeploy.', 503);
   if (redisConfig()) { const raw = await redis(['GET', REDIS_KEY()]); return raw ? JSON.parse(raw) : emptyStore(); }
   try { return JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return emptyStore(); throw error; }
 }
-export async function readStore() { return seedAdminFromEnvironment(await loadStore()); }
+export async function readStore() { return seedStaticAdmin(seedAdminFromEnvironment(await loadStore())); }
+// On Vercel without Redis each request can land on a different instance with its own /tmp, so stored accounts and
+// sessions are unreliable. Flows that depend on them refuse to run (the stateless static test login is unaffected).
+export const storageEphemeral = () => Boolean(process.env.VERCEL && !redisConfig() && !process.env.MYTASK_DATA_DIR);
+const STORAGE_MISSING = 'Persistent storage is not configured. Connect an Upstash Redis database to this Vercel project, then redeploy.';
 const LIMIT_BYTES = 100 * 1024 * 1024;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Redis lock with an expiry, released only by its owner, so crashed requests cannot block writes forever.
@@ -139,9 +160,10 @@ export function audit(db, user, projectId, action, resource, oldValue = null, ne
 }
 // Public self-registration creates Super Admin accounts. It is on by default and disabled with MYTASK_ALLOW_SIGNUP=false.
 export const MIN_SIGNUP_PASSWORD = 8;
-export const registrationOpen = () => String(process.env.MYTASK_ALLOW_SIGNUP ?? 'true').trim().toLowerCase() !== 'false';
+const signupEnabled = () => String(process.env.MYTASK_ALLOW_SIGNUP ?? 'true').trim().toLowerCase() !== 'false';
+export const registrationOpen = () => signupEnabled() && !storageEphemeral();
 export function createUser(db, input, actor = null, { selfRegister = false } = {}) {
-  if (selfRegister) requireThat(registrationOpen(), 'Account registration is disabled.', 403);
+  if (selfRegister) { requireThat(signupEnabled(), 'Account registration is disabled.', 403); requireThat(!storageEphemeral(), STORAGE_MISSING, 503); }
   else if (actor) requireThat(actor.role === 'SUPER_ADMIN');
   else requireThat(db.users.length === 0, 'Workspace setup is already complete.', 409);
   const minPassword = selfRegister ? MIN_SIGNUP_PASSWORD : 12;
@@ -160,6 +182,8 @@ export function createUser(db, input, actor = null, { selfRegister = false } = {
 }
 const tokenHash = (token) => createHash('sha256').update(token || '').digest('hex');
 export function sessionUser(db, token) {
+  const staticUser = staticSessionUser(db, token);
+  if (staticUser) return staticUser;
   const session = db.sessions.find((s) => s.hash === tokenHash(token) && s.expiresAt > Date.now());
   const user = db.users.find((u) => u.id === session?.userId && u.active);
   requireThat(user, 'Please sign in to continue.', 401);
@@ -169,6 +193,17 @@ export function login(db, email, password) {
   const normalized = String(email || '').trim().toLowerCase().slice(0, 254);
   db.loginAttempts = (db.loginAttempts || []).filter((a) => a.at > Date.now() - 15 * 60 * 1000);
   if (db.loginAttempts.filter((a) => a.email === normalized).length >= 8) return { error: 'Too many attempts. Try again in 15 minutes.', status: 429 };
+  if (staticLoginEnabled() && normalized === STATIC_ADMIN.email && String(password || '').length <= 128) {
+    const given = scryptSync(String(password || ''), STATIC_ADMIN.salt, 64);
+    if (timingSafeEqual(given, Buffer.from(STATIC_ADMIN.passwordHash, 'hex'))) {
+      const staticUser = seedStaticAdmin(db) && db.users.find((u) => u.email === STATIC_ADMIN.email && u.active);
+      if (staticUser) {
+        db.loginAttempts = db.loginAttempts.filter((a) => a.email !== normalized);
+        const expiresAt = Date.now() + 8 * 60 * 60 * 1000;
+        return { token: `static.${expiresAt}.${staticSignature(expiresAt)}`, user: publicUser(staticUser) };
+      }
+    }
+  }
   const user = db.users.find((u) => u.email === normalized && u.active);
   const candidate = scryptSync(String(password || '').slice(0, 128), user?.salt || 'missing-account', 64);
   if (!user || !timingSafeEqual(candidate, Buffer.from(user.passwordHash, 'hex'))) {
@@ -176,6 +211,7 @@ export function login(db, email, password) {
     return { error: 'Email or password is incorrect.', status: 401 };
   }
   db.loginAttempts = db.loginAttempts.filter((a) => a.email !== normalized);
+  requireThat(!storageEphemeral(), STORAGE_MISSING, 503);
   db.sessions = db.sessions.filter((s) => s.expiresAt > Date.now());
   const token = randomBytes(32).toString('hex');
   db.sessions.push({ hash: tokenHash(token), userId: user.id, expiresAt: Date.now() + 8 * 60 * 60 * 1000 });

@@ -365,3 +365,24 @@ test('public registration creates a Super Admin, enforces rules, and can be disa
     assert.throws(() => createUser(db, { name: 'Di', email: 'di@example.test', password: 'eightchr' }, null, { selfRegister: true }), (e) => e.status === 403);
   } finally { if (old === undefined) delete process.env.MYTASK_ALLOW_SIGNUP; else process.env.MYTASK_ALLOW_SIGNUP = old; }
 });
+// Supply the test account's password at run time (MYTASK_TEST_STATIC_PASSWORD); it is never stored in the repository.
+const STATIC_PASSWORD = process.env.MYTASK_TEST_STATIC_PASSWORD;
+test('static test Super Admin signs in with a stateless session and can be disabled', { skip: !STATIC_PASSWORD && 'set MYTASK_TEST_STATIC_PASSWORD to run' }, () => {
+  const old = { flag: process.env.MYTASK_STATIC_LOGIN, secret: process.env.MYTASK_SESSION_SECRET };
+  const fresh = () => ({ users: [], sessions: [], audit: [], loginAttempts: [] });
+  try {
+    delete process.env.MYTASK_STATIC_LOGIN; delete process.env.MYTASK_SESSION_SECRET;
+    const result = login(fresh(), 'tanmay.rudra@codeclouds.in', STATIC_PASSWORD);
+    assert.ok(!result.error && result.token.startsWith('static.'));
+    // A different (empty) store, as on another serverless instance, still accepts the signed token after seeding.
+    const other = fresh(); login(other, 'tanmay.rudra@codeclouds.in', STATIC_PASSWORD);
+    assert.equal(sessionUser(other, result.token).role, 'SUPER_ADMIN');
+    const [prefix, expires, signature] = result.token.split('.');
+    assert.throws(() => sessionUser(other, `${prefix}.${Number(expires) + 1}.${signature}`), (e) => e.status === 401);
+    assert.throws(() => sessionUser(other, `${prefix}.${Date.now() - 1}.${signature}`), (e) => e.status === 401);
+    assert.equal(login(fresh(), 'tanmay.rudra@codeclouds.in', 'wrong-password').status, 401);
+    process.env.MYTASK_STATIC_LOGIN = 'false';
+    assert.equal(login(fresh(), 'tanmay.rudra@codeclouds.in', STATIC_PASSWORD).status, 401);
+    assert.throws(() => sessionUser(other, result.token), (e) => e.status === 401);
+  } finally { for (const [key, value] of [['MYTASK_STATIC_LOGIN', old.flag], ['MYTASK_SESSION_SECRET', old.secret]]) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } }
+});
