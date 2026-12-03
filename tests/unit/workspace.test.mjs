@@ -348,3 +348,20 @@ test('disk transactions persist and serialize concurrent writes; failed writes r
     assert.equal((await readStore()).notifications.length, 5);
   } finally { if (oldDirectory) process.env.MYTASK_DATA_DIR = oldDirectory; else delete process.env.MYTASK_DATA_DIR; assert.ok(path.resolve(directory).startsWith(path.join(os.tmpdir(), 'mytask-store-test-'))); await rm(directory, { recursive: true, force: true }); }
 });
+test('public registration creates a Super Admin, enforces rules, and can be disabled', () => {
+  const db = { users: [], sessions: [], audit: [], loginAttempts: [] };
+  const old = process.env.MYTASK_ALLOW_SIGNUP;
+  try {
+    delete process.env.MYTASK_ALLOW_SIGNUP;
+    const first = createUser(db, { name: 'Ada', email: 'Ada@Example.test', password: 'eightchr' }, null, { selfRegister: true });
+    assert.equal(first.role, 'SUPER_ADMIN');
+    assert.equal(first.email, 'ada@example.test');
+    const second = createUser(db, { name: 'Bob', email: 'bob@example.test', password: 'eightchr', role: 'QA_MEMBER' }, null, { selfRegister: true });
+    assert.equal(second.role, 'SUPER_ADMIN', 'client-supplied role is ignored');
+    assert.throws(() => createUser(db, { name: 'Bob', email: 'bob@example.test', password: 'eightchr' }, null, { selfRegister: true }), (e) => e.status === 409);
+    assert.throws(() => createUser(db, { name: 'Cy', email: 'cy@example.test', password: 'short' }, null, { selfRegister: true }), (e) => e.status === 400);
+    assert.equal(login(db, 'ada@example.test', 'eightchr').user.role, 'SUPER_ADMIN');
+    process.env.MYTASK_ALLOW_SIGNUP = 'false';
+    assert.throws(() => createUser(db, { name: 'Di', email: 'di@example.test', password: 'eightchr' }, null, { selfRegister: true }), (e) => e.status === 403);
+  } finally { if (old === undefined) delete process.env.MYTASK_ALLOW_SIGNUP; else process.env.MYTASK_ALLOW_SIGNUP = old; }
+});

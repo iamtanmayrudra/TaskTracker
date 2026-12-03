@@ -133,15 +133,20 @@ function clientNameValue(value = '') {
 export function audit(db, user, projectId, action, resource, oldValue = null, newValue = null, team = null) {
   db.audit.push({ id: id(), userId: user.id, userName: user.name, role: user.role, projectId, resource, action, oldValue, newValue, team, timestamp: now() });
 }
-export function createUser(db, input, actor = null) {
-  if (actor) requireThat(actor.role === 'SUPER_ADMIN');
+// Public self-registration creates Super Admin accounts. It is on by default and disabled with MYTASK_ALLOW_SIGNUP=false.
+export const MIN_SIGNUP_PASSWORD = 8;
+export const registrationOpen = () => String(process.env.MYTASK_ALLOW_SIGNUP ?? 'true').trim().toLowerCase() !== 'false';
+export function createUser(db, input, actor = null, { selfRegister = false } = {}) {
+  if (selfRegister) requireThat(registrationOpen(), 'Account registration is disabled.', 403);
+  else if (actor) requireThat(actor.role === 'SUPER_ADMIN');
   else requireThat(db.users.length === 0, 'Workspace setup is already complete.', 409);
+  const minPassword = selfRegister ? MIN_SIGNUP_PASSWORD : 12;
   const name = textValue(input.name, 'Name');
   const email = textValue(input.email, 'Email', 254).toLowerCase();
   requireThat(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid email address.', 400);
   requireThat(!db.users.some((u) => u.email === email), 'An account with that email already exists.', 409);
-  requireThat(typeof input.password === 'string' && input.password.length >= 12 && input.password.length <= 128, 'Password must contain 12–128 characters.', 400);
-  const role = actor ? input.role : 'SUPER_ADMIN';
+  requireThat(typeof input.password === 'string' && input.password.length >= minPassword && input.password.length <= 128, `Password must contain ${minPassword}–128 characters.`, 400);
+  const role = actor && !selfRegister ? input.role : 'SUPER_ADMIN';
   requireThat(ROLES.includes(role), 'Select a valid role.', 400);
   const salt = randomBytes(16).toString('hex');
   const user = { id: id(), name, email, role, active: true, salt, passwordHash: scryptSync(input.password, salt, 64).toString('hex'), createdAt: now() };

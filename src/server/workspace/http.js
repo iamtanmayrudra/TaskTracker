@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { transaction, readStore, sessionUser, createUser, login, logout, workspaceSnapshot, applyAction, downloadDocument, WorkspaceError, requireThat } from './store.mjs';
+import { transaction, readStore, sessionUser, createUser, registrationOpen, login, logout, workspaceSnapshot, applyAction, downloadDocument, WorkspaceError, requireThat } from './store.mjs';
 
 
 
@@ -30,8 +30,10 @@ export async function GET(request, context) {
     const route = path.join('/');
     if (route === 'session') {
       const db = await readStore();
-      if (!db.users.length) return response({ setupRequired: true, setupAllowed: process.env.NODE_ENV !== 'production' });
-      const user = sessionUser(db, request.cookies.get(COOKIE)?.value);
+      if (!db.users.length) return response({ setupRequired: true, setupAllowed: process.env.NODE_ENV !== 'production', registrationOpen: registrationOpen() });
+      let user;
+      try { user = sessionUser(db, request.cookies.get(COOKIE)?.value); }
+      catch (error) { if (error instanceof WorkspaceError && error.status === 401) return response({ error: error.message, registrationOpen: registrationOpen() }, 401); throw error; }
       return response({ user: { id: user.id, name: user.name, role: user.role } });
     }
     if (route === 'snapshot') {
@@ -50,11 +52,12 @@ export async function POST(request, context) {
     originCheck(request);
     const { path } = await context.params;
     const route = path.join('/');
-    if (route === 'login' || route === 'setup') {
+    if (route === 'login' || route === 'setup' || route === 'register') {
       const input = await jsonBody(request);
       if (route === 'setup') requireThat(process.env.NODE_ENV !== 'production', 'Use the server provisioning command to create the first administrator in production.', 403);
       const result = await transaction((db) => {
         if (route === 'setup') createUser(db, input);
+        if (route === 'register') createUser(db, input, null, { selfRegister: true });
         return login(db, input.email, input.password);
       });
       if (result.error) return response({ error: result.error }, result.status);

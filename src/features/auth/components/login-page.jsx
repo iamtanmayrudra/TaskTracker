@@ -8,7 +8,11 @@ export default function LoginPage() {
   const router = useRouter();
   const showToast = useToast();
   const [showPassword, setShowPassword] = useState(false);
-  const [setup, setSetup] = useState(false);
+  const [firstSetup, setFirstSetup] = useState(false);
+  const [canRegister, setCanRegister] = useState(false);
+  const [registering, setRegistering] = useState(false);
+  const setup = firstSetup || registering; // either mode creates a Super Admin account
+  const minPassword = firstSetup ? 12 : 8;
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -19,7 +23,8 @@ export default function LoginPage() {
       if (data.user) { router.replace('/dashboard'); return; }
       if (response.status !== 401 && !response.ok) throw new Error(data.error || 'Unable to load sign-in.');
       // Show the first-time setup form only where the server allows it; otherwise default to sign-in.
-      setSetup(Boolean(data.setupRequired) && data.setupAllowed !== false);
+      setFirstSetup(Boolean(data.setupRequired) && data.setupAllowed !== false);
+      setCanRegister(data.registrationOpen !== false);
     }).catch((error) => setError(error.message)).finally(() => setLoading(false));
   }, [router]);
 
@@ -28,10 +33,10 @@ export default function LoginPage() {
     setBusy(true); setError('');
     try {
       const values = Object.fromEntries(new FormData(event.currentTarget));
-      const response = await fetch(`/api/workspace/${setup ? 'setup' : 'login'}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
+      const response = await fetch(`/api/workspace/${firstSetup ? 'setup' : registering ? 'register' : 'login'}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
-      showToast(setup ? 'Workspace created successfully.' : 'Signed in successfully.');
+      showToast(firstSetup ? 'Workspace created successfully.' : registering ? 'Account created successfully.' : 'Signed in successfully.');
       router.replace('/dashboard'); router.refresh();
     } catch (error) { setError(error.message || 'Unable to sign in. Please try again.'); }
     finally { setBusy(false); }
@@ -60,8 +65,8 @@ export default function LoginPage() {
 
         <section className="flex flex-col justify-center p-8 sm:p-12">
           <p className="text-xs font-extrabold uppercase tracking-[.16em] text-indigo-600">Your team workspace</p>
-          <h1 className="mt-3 text-3xl font-extrabold tracking-tight">{setup ? 'Set up your workspace' : 'Welcome back'}</h1>
-          <p className="mt-3 text-sm leading-6 text-slate-500">{setup ? 'Create the first Super Admin account to organize projects, teams, and documents.' : 'Sign in to access your projects and team documents.'}</p>
+          <h1 className="mt-3 text-3xl font-extrabold tracking-tight">{firstSetup ? 'Set up your workspace' : registering ? 'Create your account' : 'Welcome back'}</h1>
+          <p className="mt-3 text-sm leading-6 text-slate-500">{firstSetup ? 'Create the first Super Admin account to organize projects, teams, and documents.' : registering ? 'Register a Super Admin account to organize projects, teams, and documents.' : 'Sign in to access your projects and team documents.'}</p>
           {error && <p role="alert" className="mt-5 rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{error}</p>}
           <form onSubmit={handleSubmit} className="mt-8 space-y-5">
             {setup && <div><label htmlFor="name" className="mb-2 block text-sm font-bold text-slate-700">Your name</label><input id="name" name="name" autoComplete="name" required maxLength={160} className="field" placeholder="Full name" /></div>}
@@ -72,7 +77,7 @@ export default function LoginPage() {
             <div>
               <label htmlFor="password" className="mb-2 block text-sm font-bold text-slate-700">Password</label>
               <div className="relative">
-                <input id="password" name="password" type={showPassword ? 'text' : 'password'} autoComplete={setup ? 'new-password' : 'current-password'} minLength={setup ? 12 : undefined} maxLength={128} required className="field pr-12" placeholder={setup ? 'At least 12 characters' : 'Enter your password'} />
+                <input id="password" name="password" type={showPassword ? 'text' : 'password'} autoComplete={setup ? 'new-password' : 'current-password'} minLength={setup ? minPassword : undefined} maxLength={128} required className="field pr-12" placeholder={setup ? `At least ${minPassword} characters` : 'Enter your password'} />
                 <button type="button" onClick={() => setShowPassword((visible) => !visible)} aria-label={showPassword ? 'Hide password' : 'Show password'} aria-pressed={showPassword} className="absolute inset-y-1 right-1 flex w-10 items-center justify-center rounded-lg text-indigo-600 hover:bg-indigo-50 focus:outline-none focus:ring-2 focus:ring-indigo-400">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5" aria-hidden="true">
                     {showPassword ? <><path d="m3 3 18 18M10.6 10.6a2 2 0 0 0 2.8 2.8" /><path d="M9.9 5.2A10.8 10.8 0 0 1 12 5c7 0 10 7 10 7a17 17 0 0 1-3 4M6.2 6.2C3.4 8.1 2 12 2 12s3 7 10 7a11 11 0 0 0 5.8-1.8" /></> : <><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>}
@@ -80,9 +85,11 @@ export default function LoginPage() {
                 </button>
               </div>
             </div>
-            <button type="submit" disabled={busy || loading} className="w-full rounded-xl bg-indigo-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-200 transition hover:bg-indigo-700 focus:outline-none focus:ring-4 focus:ring-indigo-200 disabled:opacity-50">{loading ? 'Loading…' : busy ? 'Please wait…' : setup ? 'Create workspace' : 'Sign in'} <span aria-hidden="true">→</span></button>
+            <button type="submit" disabled={busy || loading} className="w-full rounded-xl bg-indigo-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-200 transition hover:bg-indigo-700 focus:outline-none focus:ring-4 focus:ring-indigo-200 disabled:opacity-50">{loading ? 'Loading…' : busy ? 'Please wait…' : firstSetup ? 'Create workspace' : registering ? 'Create account' : 'Sign in'} <span aria-hidden="true">→</span></button>
           </form>
-          <p className="mt-8 text-center text-xs leading-5 text-slate-400">{setup ? 'First-time setup is available only until an administrator is created.' : 'Need an account? Contact your workspace administrator.'}</p>
+          <p className="mt-8 text-center text-xs leading-5 text-slate-400">
+            {firstSetup ? 'First-time setup is available only until an administrator is created.' : registering ? <>Already have an account? <button type="button" className="font-bold text-indigo-600 hover:underline" onClick={() => { setRegistering(false); setError(''); }}>Sign in</button></> : canRegister ? <>Need an account? <button type="button" className="font-bold text-indigo-600 hover:underline" onClick={() => { setRegistering(true); setError(''); }}>Register as Super Admin</button></> : 'Need an account? Contact your workspace administrator.'}
+          </p>
         </section>
       </div>
     </main>
