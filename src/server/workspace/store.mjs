@@ -41,9 +41,10 @@ export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DI
 // Used automatically when its URL and token are present in the environment; otherwise the local file store is used.
 const REDIS_KEY = () => process.env.MYTASK_REDIS_KEY || 'mytask:workspace';
 function redisConfig() {
-  // Accepts KV_REST_API_URL / UPSTASH_REDIS_REST_URL with any integration prefix (e.g. STORAGE_KV_REST_API_URL).
+  // Accepts any <PREFIX>_REST_API_URL / <PREFIX>_REDIS_REST_URL with its matching _TOKEN, e.g. KV_REST_API_URL,
+  // UPSTASH_REDIS_REST_URL, or STORAGE_REST_API_URL when the Vercel integration uses a custom prefix.
   for (const [name, url] of Object.entries(process.env)) {
-    const match = name.match(/^(.*)(KV_REST_API|UPSTASH_REDIS_REST)_URL$/);
+    const match = name.match(/^(.*)(REST_API|REDIS_REST)_URL$/);
     const token = match && process.env[`${match[1]}${match[2]}_TOKEN`];
     if (url && token) return { url: url.replace(/\/$/, ''), token };
   }
