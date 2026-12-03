@@ -46,6 +46,8 @@ npm run build
 npm start
 ```
 
+Alternatively, on a host that starts with an empty store (for example a fresh deployment), set `MYTASK_ADMIN_NAME`, `MYTASK_ADMIN_EMAIL`, and `MYTASK_ADMIN_PASSWORD` in the host's environment settings. While the workspace has no users, that Super Admin is created automatically on the first request, so you can sign in without running the command. The password is not subject to the 12-character form rule here, but use a strong one on any public site. Never commit it to the repository.
+
 Provisioning works only for an empty workspace. Remove the password environment variable afterward. Use HTTPS and private persistent storage for deployment; database/object-storage migration, account recovery, and production hardening remain follow-up work.
 
 ## Verification

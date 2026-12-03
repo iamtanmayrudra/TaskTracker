@@ -36,9 +36,20 @@ function visibleTimeEntries(db, user) {
 }
 const emptyStore = () => ({ version: 1, users: [], sessions: [], projects: [], folders: [], documents: [], tasks: [], audit: [], notifications: [], loginAttempts: [] });
 export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DIR || path.join(process.cwd(), '.mytask-data')); }
+// Optional environment-provisioned Super Admin for hosts where the file store starts empty (e.g. a fresh deploy).
+// Applies only while the workspace has no users; the password comes from the server environment, never source code.
+function seedAdminFromEnvironment(db) {
+  const { MYTASK_ADMIN_NAME: name, MYTASK_ADMIN_EMAIL: email, MYTASK_ADMIN_PASSWORD: password } = process.env;
+  if (db.users.length || !name?.trim() || !email?.trim() || !password) return db;
+  const salt = randomBytes(16).toString('hex');
+  const user = { id: id(), name: name.trim(), email: email.trim().toLowerCase(), role: 'SUPER_ADMIN', active: true, salt, passwordHash: scryptSync(password, salt, 64).toString('hex'), createdAt: now() };
+  db.users.push(user);
+  audit(db, user, null, 'User created', user.id, null, publicUser(user));
+  return db;
+}
 export async function readStore() {
-  try { return JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return emptyStore(); throw error; }
+  try { return seedAdminFromEnvironment(JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8'))); }
+  catch (error) { if (error.code === 'ENOENT') return seedAdminFromEnvironment(emptyStore()); throw error; }
 }
 // A filesystem lock also serializes mutations across Next.js workers on this machine.
 export async function transaction(work) {
