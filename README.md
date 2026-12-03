@@ -36,6 +36,16 @@ The Super Admin can override assignments. Project Managers cannot assign develop
 - The UI refreshes access and notifications every 15 seconds and on window focus. The API enforces assignment changes on the next request, without waiting for that refresh.
 - The original personal LocalStorage task data is untouched. It has not been imported into the new project model.
 
+## Deploying on Vercel
+
+Vercel's filesystem is read-only and not shared between instances, so the local JSON store cannot hold sessions or data there. The app instead uses an Upstash Redis database (free tier) over its REST API whenever these variables are present:
+
+1. In Vercel, open **Storage** (or **Marketplace**), add **Upstash Redis**, and connect it to the project. It sets `KV_REST_API_URL` and `KV_REST_API_TOKEN` (`UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` also work).
+2. In **Settings → Environment Variables** add `MYTASK_ADMIN_NAME`, `MYTASK_ADMIN_EMAIL`, and `MYTASK_ADMIN_PASSWORD`.
+3. Redeploy. The Super Admin is created on the first request, saved to Redis, and can sign in immediately.
+
+Notes: the whole workspace, including uploaded files, is stored as one JSON value, so keep uploads small (Vercel request bodies are limited to about 4.5 MB and Upstash request size is limited by plan). Without Redis, Vercel falls back to `/tmp`, where sessions and data disappear between instances and cold starts. Set `MYTASK_REDIS_KEY` to change the storage key if you share a database between apps.
+
 ## Production administrator provisioning
 
 Public first-user setup is disabled in production. Provide `MYTASK_ADMIN_NAME`, `MYTASK_ADMIN_EMAIL`, and `MYTASK_ADMIN_PASSWORD` through your server environment, then run:

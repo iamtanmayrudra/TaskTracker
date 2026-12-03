@@ -9,7 +9,6 @@ export default function LoginPage() {
   const showToast = useToast();
   const [showPassword, setShowPassword] = useState(false);
   const [setup, setSetup] = useState(false);
-  const [setupAllowed, setSetupAllowed] = useState(true);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -19,8 +18,8 @@ export default function LoginPage() {
       const data = await response.json();
       if (data.user) { router.replace('/dashboard'); return; }
       if (response.status !== 401 && !response.ok) throw new Error(data.error || 'Unable to load sign-in.');
-      setSetup(Boolean(data.setupRequired));
-      setSetupAllowed(data.setupAllowed !== false);
+      // Show the first-time setup form only where the server allows it; otherwise default to sign-in.
+      setSetup(Boolean(data.setupRequired) && data.setupAllowed !== false);
     }).catch((error) => setError(error.message)).finally(() => setLoading(false));
   }, [router]);
 
@@ -64,7 +63,6 @@ export default function LoginPage() {
           <h1 className="mt-3 text-3xl font-extrabold tracking-tight">{setup ? 'Set up your workspace' : 'Welcome back'}</h1>
           <p className="mt-3 text-sm leading-6 text-slate-500">{setup ? 'Create the first Super Admin account to organize projects, teams, and documents.' : 'Sign in to access your projects and team documents.'}</p>
           {error && <p role="alert" className="mt-5 rounded-xl bg-rose-50 p-3 text-sm text-rose-700">{error}</p>}
-          {setup && !setupAllowed && <p className="mt-4 text-sm text-slate-600">An administrator must provision this workspace on the server before sign-in is available.</p>}
           <form onSubmit={handleSubmit} className="mt-8 space-y-5">
             {setup && <div><label htmlFor="name" className="mb-2 block text-sm font-bold text-slate-700">Your name</label><input id="name" name="name" autoComplete="name" required maxLength={160} className="field" placeholder="Full name" /></div>}
             <div>
@@ -82,7 +80,7 @@ export default function LoginPage() {
                 </button>
               </div>
             </div>
-            <button type="submit" disabled={busy || loading || (setup && !setupAllowed)} className="w-full rounded-xl bg-indigo-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-200 transition hover:bg-indigo-700 focus:outline-none focus:ring-4 focus:ring-indigo-200 disabled:opacity-50">{loading ? 'Loading…' : busy ? 'Please wait…' : setup ? 'Create workspace' : 'Sign in'} <span aria-hidden="true">→</span></button>
+            <button type="submit" disabled={busy || loading} className="w-full rounded-xl bg-indigo-600 px-4 py-3.5 text-sm font-bold text-white shadow-lg shadow-indigo-200 transition hover:bg-indigo-700 focus:outline-none focus:ring-4 focus:ring-indigo-200 disabled:opacity-50">{loading ? 'Loading…' : busy ? 'Please wait…' : setup ? 'Create workspace' : 'Sign in'} <span aria-hidden="true">→</span></button>
           </form>
           <p className="mt-8 text-center text-xs leading-5 text-slate-400">{setup ? 'First-time setup is available only until an administrator is created.' : 'Need an account? Contact your workspace administrator.'}</p>
         </section>

@@ -35,7 +35,23 @@ function visibleTimeEntries(db, user) {
   }).map((entry) => ({ ...entry, user: publicUser(db.users.find((u) => u.id === entry.userId)), projectName: db.projects.find((p) => p.id === entry.projectId)?.name || entry.projectName })).reverse();
 }
 const emptyStore = () => ({ version: 1, users: [], sessions: [], projects: [], folders: [], documents: [], tasks: [], audit: [], notifications: [], loginAttempts: [] });
-export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DIR || path.join(process.cwd(), '.mytask-data')); }
+// Serverless hosts (Vercel) have a read-only project directory, so default the file store to /tmp there.
+export function dataDirectory() { return path.resolve(process.env.MYTASK_DATA_DIR || (process.env.VERCEL ? '/tmp/mytask-data' : path.join(process.cwd(), '.mytask-data'))); }
+// Durable storage for serverless hosts: an Upstash Redis (or Vercel KV) database reached over its REST API.
+// Used automatically when its URL and token are present in the environment; otherwise the local file store is used.
+const REDIS_KEY = () => process.env.MYTASK_REDIS_KEY || 'mytask:workspace';
+function redisConfig() {
+  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+  return url && token ? { url: url.replace(/\/$/, ''), token } : null;
+}
+async function redis(command) {
+  const { url, token } = redisConfig();
+  const response = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(command), cache: 'no-store' });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) throw new WorkspaceError('Storage is unavailable. Please try again.', 503);
+  return data.result;
+}
 // Optional environment-provisioned Super Admin for hosts where the file store starts empty (e.g. a fresh deploy).
 // Applies only while the workspace has no users; the password comes from the server environment, never source code.
 function seedAdminFromEnvironment(db) {
@@ -47,19 +63,43 @@ function seedAdminFromEnvironment(db) {
   audit(db, user, null, 'User created', user.id, null, publicUser(user));
   return db;
 }
-export async function readStore() {
-  try { return seedAdminFromEnvironment(JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8'))); }
-  catch (error) { if (error.code === 'ENOENT') return seedAdminFromEnvironment(emptyStore()); throw error; }
+async function loadStore() {
+  if (redisConfig()) { const raw = await redis(['GET', REDIS_KEY()]); return raw ? JSON.parse(raw) : emptyStore(); }
+  try { return JSON.parse(await readFile(path.join(dataDirectory(), 'workspace.json'), 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return emptyStore(); throw error; }
+}
+export async function readStore() { return seedAdminFromEnvironment(await loadStore()); }
+const LIMIT_BYTES = 100 * 1024 * 1024;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Redis lock with an expiry, released only by its owner, so crashed requests cannot block writes forever.
+async function redisTransaction(work) {
+  const token = id();
+  const lock = `${REDIS_KEY()}:lock`;
+  let acquired = false;
+  for (let attempt = 0; attempt < 100 && !acquired; attempt++) {
+    acquired = (await redis(['SET', lock, token, 'NX', 'PX', '15000'])) === 'OK';
+    if (!acquired) await sleep(60);
+  }
+  requireThat(acquired, 'Storage is busy. Please try again.', 503);
+  try {
+    const db = await readStore();
+    const result = await work(db);
+    const content = JSON.stringify(db);
+    requireThat(Buffer.byteLength(content) <= LIMIT_BYTES, 'Storage has reached its size limit.', 413);
+    await redis(['SET', REDIS_KEY(), content]);
+    return result;
+  } finally { await redis(['EVAL', "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end", '1', lock, token]).catch(() => {}); }
 }
 // A filesystem lock also serializes mutations across Next.js workers on this machine.
 export async function transaction(work) {
+  if (redisConfig()) return redisTransaction(work);
   const directory = dataDirectory();
   await mkdir(directory, { recursive: true });
   const lock = path.join(directory, 'write.lock');
   let acquired = false;
   for (let attempt = 0; attempt < 100; attempt++) {
     try { await mkdir(lock); acquired = true; break; }
-    catch (error) { if (error.code !== 'EEXIST') throw error; await new Promise((resolve) => setTimeout(resolve, 40)); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; await sleep(40); }
   }
   requireThat(acquired, 'Storage is busy. Please try again.', 503);
   const temporary = path.join(directory, `workspace-${id()}.tmp`);
@@ -67,7 +107,7 @@ export async function transaction(work) {
     const db = await readStore();
     const result = await work(db);
     const content = JSON.stringify(db);
-    requireThat(Buffer.byteLength(content) <= 100 * 1024 * 1024, 'Local storage has reached its 100 MB limit.', 413);
+    requireThat(Buffer.byteLength(content) <= LIMIT_BYTES, 'Local storage has reached its 100 MB limit.', 413);
     await writeFile(temporary, content, { mode: 0o600 });
     await rename(temporary, path.join(directory, 'workspace.json'));
     return result;
